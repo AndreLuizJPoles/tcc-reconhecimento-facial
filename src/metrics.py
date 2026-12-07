@@ -1,4 +1,4 @@
-"""Métricas de identificação 1:N, matriz FP/FN e latência."""
+"""Métricas de identificação 1:N e de verificação 1:1 (10-fold)."""
 
 from __future__ import annotations
 
@@ -374,6 +374,253 @@ def save_metrics_summary(report: EvaluationReport, path: str | Path) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report.to_summary_dict(), indent=2), encoding="utf-8")
     return output
+
+
+VERIFICATION_PROTOCOL = (
+    "10-fold (KFold shuffle=False): o limiar maximiza a acurácia nos 9 folds "
+    "e a acurácia é medida no fold restante; reporta-se média e desvio-padrão "
+    "(populacional, como no InsightFace). Similaridade de cosseno em embeddings "
+    "L2; par é match se score >= limiar. TAR@FAR: limiar = quantil (1 - FAR) "
+    "dos impostores de treino, TAR nos genuínos do fold de teste."
+)
+FAR_TARGETS = (1e-2, 1e-3, 1e-4)
+
+
+def _far_key(far: float) -> str:
+    return f"{far:.0e}"
+
+
+def pair_cosine_scores(embeddings: np.ndarray) -> np.ndarray:
+    """Cosseno entre pares ``(0,1), (2,3), ...`` de um lote já empilhado."""
+    matrix = np.asarray(embeddings, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[0] < 2 or matrix.shape[0] % 2 != 0:
+        raise ValueError(
+            "embeddings deve ter shape (2P, D) com um par a cada duas linhas."
+        )
+    left = matrix[0::2]
+    right = matrix[1::2]
+    left_norm = np.linalg.norm(left, axis=1, keepdims=True)
+    right_norm = np.linalg.norm(right, axis=1, keepdims=True)
+    if np.any(left_norm == 0) or np.any(right_norm == 0):
+        raise ValueError("Não é possível comparar embeddings nulos.")
+    scores = np.sum((left / left_norm) * (right / right_norm), axis=1)
+    return np.clip(scores, -1.0, 1.0)
+
+
+def _best_accuracy_threshold(
+    scores: np.ndarray,
+    labels: np.ndarray,
+) -> tuple[float, float]:
+    """Maior limiar de cosseno que maximiza a acurácia (empate -> mais estrito)."""
+    unique = np.unique(scores)
+    if unique.size == 0:
+        raise ValueError("Sem scores para escolher o limiar.")
+    thresholds = np.concatenate([unique, [float(unique[-1]) + 1.0]])
+    predictions = scores[:, None] >= thresholds[None, :]
+    accuracy = np.mean(predictions == labels[:, None], axis=0)
+    best_index = int(np.flatnonzero(accuracy == accuracy.max())[-1])
+    return float(thresholds[best_index]), float(accuracy[best_index])
+
+
+def _equal_error_rate(
+    fpr: np.ndarray,
+    tpr: np.ndarray,
+    thresholds: np.ndarray,
+) -> tuple[float, float]:
+    """EER interpolado no cruzamento FAR = FRR, e o limiar correspondente."""
+    false_negative = 1.0 - tpr
+    difference = fpr - false_negative
+    crossings = np.where(np.diff(np.sign(difference)))[0]
+    if crossings.size == 0:
+        index = int(np.argmin(np.abs(difference)))
+        eer = float((fpr[index] + false_negative[index]) / 2.0)
+        threshold = float(thresholds[min(index, len(thresholds) - 1)])
+        return eer, threshold
+
+    index = int(crossings[0])
+    gap = float(difference[index + 1] - difference[index])
+    alpha = 0.0 if gap == 0 else float(-difference[index] / gap)
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    eer = float(fpr[index] + alpha * (fpr[index + 1] - fpr[index]))
+    if index + 1 < len(thresholds):
+        left = thresholds[index]
+        right = thresholds[index + 1]
+        if np.isfinite(left) and np.isfinite(right):
+            threshold = float(left + alpha * (right - left))
+        elif np.isfinite(right):
+            threshold = float(right)
+        else:
+            threshold = float(left) if np.isfinite(left) else float("nan")
+    else:
+        threshold = float(thresholds[index]) if np.isfinite(thresholds[index]) else float("nan")
+    return eer, threshold
+
+
+@dataclass
+class VerificationReport:
+    """Resultado do protocolo 1:1 em um benchmark."""
+
+    accuracy_mean: float
+    accuracy_std: float
+    fold_accuracies: list[float]
+    fold_thresholds: list[float]
+    auc: float
+    eer: float
+    eer_threshold: float
+    tar_at_far: dict[str, float]
+    far_at_target: dict[str, float]
+    best_threshold: float
+    best_threshold_mean: float
+    best_threshold_std: float
+    n_pairs: int
+    n_genuine: int
+    n_impostor: int
+    n_folds: int
+    benchmark: str = ""
+    model: str = ""
+    flip: bool = False
+    device: str = ""
+    batch_size: int = 0
+    embed_seconds: float = 0.0
+    roc_fpr: np.ndarray | None = None
+    roc_tpr: np.ndarray | None = None
+    roc_thresholds: np.ndarray | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "benchmark": self.benchmark,
+            "model": self.model,
+            "flip": self.flip,
+            "device": self.device,
+            "batch_size": self.batch_size,
+            "protocol": VERIFICATION_PROTOCOL,
+            "similarity": "cosine",
+            "n_pairs": self.n_pairs,
+            "n_genuine": self.n_genuine,
+            "n_impostor": self.n_impostor,
+            "n_folds": self.n_folds,
+            "accuracy_mean": self.accuracy_mean,
+            "accuracy_std": self.accuracy_std,
+            "accuracy_percent": self.accuracy_mean * 100.0,
+            "accuracy_std_percent": self.accuracy_std * 100.0,
+            "fold_accuracies": list(self.fold_accuracies),
+            "fold_thresholds": list(self.fold_thresholds),
+            "auc": self.auc,
+            "eer": self.eer,
+            "eer_threshold": self.eer_threshold,
+            "tar_at_far": dict(self.tar_at_far),
+            "far_at_target": dict(self.far_at_target),
+            "best_threshold": self.best_threshold,
+            "best_threshold_mean": self.best_threshold_mean,
+            "best_threshold_std": self.best_threshold_std,
+            "embed_seconds": self.embed_seconds,
+        }
+
+
+def evaluate_verification(
+    scores: Iterable[float] | np.ndarray,
+    issame: Iterable[bool] | np.ndarray,
+    *,
+    n_folds: int = 10,
+    far_targets: tuple[float, ...] = FAR_TARGETS,
+) -> VerificationReport:
+    """Protocolo padrão de verificação: 10-fold, ROC/AUC, EER e TAR@FAR.
+
+    ``scores`` é a similaridade de cosseno de cada par (maior = mais parecido).
+    Os folds não são embaralhados: os ``.bin`` do InsightFace já vêm na ordem
+    dos folds oficiais.
+    """
+    from sklearn.metrics import roc_auc_score, roc_curve
+    from sklearn.model_selection import KFold
+
+    pair_scores = np.asarray(list(scores) if not isinstance(scores, np.ndarray) else scores, dtype=np.float64)
+    pair_scores = pair_scores.reshape(-1)
+    labels = np.asarray(list(issame) if not isinstance(issame, np.ndarray) else issame).reshape(-1)
+    if labels.dtype != bool:
+        if not np.issubdtype(labels.dtype, np.number):
+            raise ValueError("issame precisa ser booleano ou 0/1.")
+        labels = labels.astype(np.int64).astype(bool)
+    if pair_scores.shape != labels.shape or pair_scores.size == 0:
+        raise ValueError("scores e issame precisam ter o mesmo tamanho não vazio.")
+    if not np.all(np.isfinite(pair_scores)):
+        raise ValueError("scores contêm NaN ou infinito.")
+    if n_folds < 2:
+        raise ValueError("n_folds precisa ser >= 2 (há um fold de teste).")
+    if pair_scores.size < n_folds:
+        raise ValueError(
+            f"Há {pair_scores.size} pares e n_folds={n_folds}. "
+            "Cada fold precisa de pelo menos um par."
+        )
+    if not labels.any() or bool(np.all(labels)):
+        raise ValueError("issame precisa ter pares genuínos e impostores.")
+
+    splitter = KFold(n_splits=n_folds, shuffle=False)
+    fold_accuracies: list[float] = []
+    fold_thresholds: list[float] = []
+    tar_values = { _far_key(far): [] for far in far_targets }
+    far_values = { _far_key(far): [] for far in far_targets }
+
+    for train_index, test_index in splitter.split(pair_scores):
+        threshold, _train_accuracy = _best_accuracy_threshold(
+            pair_scores[train_index],
+            labels[train_index],
+        )
+        test_scores = pair_scores[test_index]
+        test_labels = labels[test_index]
+        test_accuracy = float(np.mean((test_scores >= threshold) == test_labels))
+        fold_accuracies.append(test_accuracy)
+        fold_thresholds.append(threshold)
+
+        train_impostors = pair_scores[train_index][~labels[train_index]]
+        if train_impostors.size == 0:
+            raise ValueError("Um fold de treino ficou sem impostores; não dá para fixar FAR.")
+        test_genuine = test_scores[test_labels]
+        test_impostors = test_scores[~test_labels]
+        if test_genuine.size == 0:
+            raise ValueError("Um fold de teste ficou sem genuínos; TAR indefinido.")
+        for far in far_targets:
+            key = _far_key(far)
+            operating = float(np.quantile(train_impostors, 1.0 - far))
+            tar_values[key].append(float(np.mean(test_genuine >= operating)))
+            if test_impostors.size == 0:
+                far_values[key].append(0.0)
+            else:
+                far_values[key].append(float(np.mean(test_impostors >= operating)))
+
+    fpr, tpr, roc_thresholds = roc_curve(labels.astype(np.int64), pair_scores)
+    try:
+        auc = float(roc_auc_score(labels.astype(np.int64), pair_scores))
+    except ValueError as error:
+        raise ValueError("Não foi possível calcular a AUC.") from error
+    eer, eer_threshold = _equal_error_rate(fpr, tpr, roc_thresholds)
+    if not np.isfinite(eer_threshold):
+        eer_threshold = float(np.max(pair_scores))
+
+    best_threshold, _global_accuracy = _best_accuracy_threshold(pair_scores, labels)
+    accuracy = np.asarray(fold_accuracies, dtype=np.float64)
+    chosen = np.asarray(fold_thresholds, dtype=np.float64)
+
+    return VerificationReport(
+        accuracy_mean=float(np.mean(accuracy)),
+        accuracy_std=float(np.std(accuracy)),
+        fold_accuracies=[float(value) for value in accuracy],
+        fold_thresholds=[float(value) for value in chosen],
+        auc=auc,
+        eer=float(eer),
+        eer_threshold=float(eer_threshold),
+        tar_at_far={key: float(np.mean(values)) for key, values in tar_values.items()},
+        far_at_target={key: float(np.mean(values)) for key, values in far_values.items()},
+        best_threshold=best_threshold,
+        best_threshold_mean=float(np.mean(chosen)),
+        best_threshold_std=float(np.std(chosen)),
+        n_pairs=int(pair_scores.size),
+        n_genuine=int(np.sum(labels)),
+        n_impostor=int(np.sum(~labels)),
+        n_folds=n_folds,
+        roc_fpr=np.asarray(fpr, dtype=np.float64),
+        roc_tpr=np.asarray(tpr, dtype=np.float64),
+        roc_thresholds=np.asarray(roc_thresholds, dtype=np.float64),
+    )
 
 
 def append_metrics_table_row(

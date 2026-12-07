@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -54,3 +55,31 @@ class AdaptedArcFaceExtractor:
                 )
             )
         return adapted
+
+    def embed_aligned(
+        self,
+        images: np.ndarray | Sequence[np.ndarray],
+        *,
+        flip: bool = False,
+        batch_size: int = 32,
+    ) -> np.ndarray:
+        """Mesmo contrato de ``embed_aligned``: flip no backbone, depois o adaptador.
+
+        O espelhamento soma features cruas do buffalo_l. A projeção linear
+        entra só no vetor já normalizado, e devolve L2 de novo.
+        """
+        embeddings = self._base.embed_aligned(images, flip=flip, batch_size=batch_size)
+        if embeddings.shape[1] != self._adapter.dim:
+            raise ValueError(
+                f"Dimensão do embedding {embeddings.shape[1]} difere do adaptador "
+                f"{self._adapter.dim}."
+            )
+
+        import torch
+
+        resolved = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._adapter.eval()
+        tensor = torch.from_numpy(np.asarray(embeddings, dtype=np.float32)).to(resolved)
+        with torch.no_grad():
+            projected = self._adapter(tensor).detach().cpu().numpy()
+        return np.asarray(projected, dtype=np.float32)

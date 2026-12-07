@@ -22,7 +22,7 @@ Cadastro, identificação e avaliação usam sempre essa face alinhada, não a f
 
 ## Interface multi-modelo
 
-`FaceEmbedder` é o contrato comum (`extract(image) -> list[FaceDetection]`). A factory `get_embedder(--model, --adapter)` devolve:
+`FaceEmbedder` é o contrato comum. `extract(image)` detecta, alinha e embute. `embed_aligned(images)` embute faces que **já chegaram alinhadas** (benchmarks `.bin`, sem detector): entrada `uint8` BGR, saída `(N, D)` com L2, e `flip=True` faz `normalize(f(x) + f(flip(x)))`. A factory `get_embedder(--model, --adapter)` devolve:
 
 | Modelo | Status |
 |--------|--------|
@@ -65,7 +65,8 @@ Python 3.10+. No diretório do projeto:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
@@ -111,6 +112,56 @@ Métricas: identification rate, closed-set accuracy, open-set rejection, rank-1,
 
 Se a máquina não tiver rede no CI, `prepare-lfw` não roda lá: os testes unitários usam pastas temporárias e mocks, sem baixar LFW nem `buffalo_l`.
 
+## Verificação 1:1 (LFW, CFP-FP, AgeDB-30, CALFW, CPLFW)
+
+Além da identificação 1:N, o pipeline roda o protocolo padrão de verificação dos `.bin` do InsightFace: pares já alinhados em 112×112. O detector não entra — só `embed_aligned`.
+
+São 10 folds **sem embaralhar** (a ordem do arquivo já é a dos folds oficiais). Em cada fold o limiar de cosseno é o que maximiza a acurácia nos outros 9; a acurácia sai no fold que ficou de fora. O resumo é média ± desvio-padrão. Também saem ROC/AUC, EER, TAR@FAR em 1e-2, 1e-3 e 1e-4, e o melhor limiar.
+
+### De onde vêm os `.bin`
+
+Não é o `lfw.tgz` da UMass. Os arquivos `lfw.bin`, `cfp_fp.bin`, `agedb_30.bin`, `calfw.bin` e `cplfw.bin` acompanham os pacotes de treino do [Dataset Zoo do InsightFace](https://github.com/deepinsight/insightface/blob/master/recognition/_datasets_/README.md):
+
+- **MS1M-ArcFace** (pasta `faces_emore`) traz os cinco, mais `cfp_ff.bin` e `vgg2_fp.bin`. [Google Drive](https://drive.google.com/file/d/1SXS4-Am3bsKSK615qbYdbA_FMVh3sAvR/view?usp=sharing), [Baidu](https://pan.baidu.com/s/1S6LJZGdqcZRle1vlcMzHOQ).
+- **MS1M-RetinaFace** traz o mesmo estilo de validação (`lfw.bin`, `cfp_fp.bin`, `agedb_30.bin`, `cfp_ff.bin`). [Google Drive](https://drive.google.com/file/d/1JgmzL9OLTqDAZE86pBgETtSQL4USKTFy/view?usp=sharing), [Baidu](https://pan.baidu.com/s/1RBnaW88PC6cKqtYwgfVX8Q) (código `8eb3`). CALFW e CPLFW estão no pacote `faces_emore`.
+
+O `train.rec` é grande e não entra no Git. O script abaixo só copia os `.bin`:
+
+```bash
+python scripts/prepare_verification.py --archive caminho/faces_emore.zip --benchmarks lfw cfp_fp agedb_30 calfw cplfw
+```
+
+Também aceita a pasta já extraída no lugar do zip. Atalho, se não quiser baixar o pacote inteiro: um espelho comunitário só dos `.bin` (mesmo pickle; não é o zoo oficial):
+
+```bash
+python scripts/prepare_verification.py --benchmarks lfw cfp_fp agedb_30 calfw cplfw
+# equivalente:
+python -m src.main prepare-verification --benchmarks lfw
+```
+
+Os arquivos vão para `data/verification/` (gitignored). Se o espelho falhar, baixe o pacote oficial e use `--archive`, ou copie os `.bin` na mão e rode com `--source local`.
+
+### Rodar o ArcFace
+
+```bash
+python -m src.main verify --model arcface --benchmarks lfw cfp_fp agedb_30 calfw cplfw --device cpu
+python -m src.main verify --model arcface --benchmarks lfw --device cpu --flip --roc
+```
+
+`--device cuda` usa a GPU do ONNX (`ctx_id=0`; precisa de `onnxruntime-gpu`). `--flip` é o protocolo com que o InsightFace publica a tabela do `buffalo_l`: LFW 99,83%, CFP-FP 99,33%, AgeDB-30 98,23% ([model zoo](https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md)). CALFW e CPLFW não estão nessa tabela.
+
+Saídas em `results/verification/` (também gitignored): um CSV e um JSON por benchmark, `summary.csv` / `summary.json` com a tabela, e, com `--roc`, a curva em PNG e os pontos em JSON. Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
+
+### Para plugar AuraFace ou AdaFace
+
+O `verify` não chama `extract`. O modelo novo precisa implementar `embed_aligned(images, *, flip=False, batch_size=32)`:
+
+1. Receber `uint8` BGR, HWC ou NHWC, já alinhado em 112×112 (quem espera RGB converte aqui).
+2. Devolver `float32` `(N, D)` com norma L2 = 1.
+3. Com `flip=True`, somar a saída **crua** da rede na imagem e no espelho horizontal e normalizar só no final.
+
+O nome do extrator entra na factory (`get_embedder`) e o comando continua `--model <nome> --benchmarks ...`.
+
 ## Como testar
 
 ```bash
@@ -118,13 +169,14 @@ pip install -r requirements.txt
 pytest
 ```
 
-Cobertura: factory/protocolo, adaptador 512→512 + L2, métricas sintéticas, prepare-lfw em filesystem fake, train/evaluate com extractor mockado, enroll/identify.
+Cobertura: factory/protocolo, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify. Os testes não baixam LFW nem `buffalo_l`.
 
 ## Limitações
 
-- Só ArcFace está implementado; CosFace/AuraFace ficam para o grupo
+- Só ArcFace implementa `extract` e `embed_aligned`; CosFace/AuraFace/AdaFace ficam para o grupo (o contrato está em `FaceEmbedder`)
 - Adaptador leve, não treino full iresnet50
-- LFW + subconjunto: precisa de download local (não versionado)
+- LFW em pastas e os `.bin` de verificação precisam de download local (não versionados)
+- Os números do model zoo do `buffalo_l` usam `--flip`; sem a flag a acurácia costuma ficar um pouco abaixo
 - Threshold do `identify` manual continua podendo ser passado na mão; no `evaluate` ele vem da val
 - Qualidade depende da detecção/alinhamento do `buffalo_l`
 - Índice `results/gallery.npz` e checkpoints do adaptador não devem ir para o GitHub
@@ -133,4 +185,5 @@ Cobertura: factory/protocolo, adaptador 512→512 + L2, métricas sintéticas, p
 
 - Deng, J., Guo, J., Xue, N., & Zafeiriou, S. (2019). ArcFace: Additive Angular Margin Loss for Deep Face Recognition. *CVPR*.
 - InsightFace: https://github.com/deepinsight/insightface
+- Dataset Zoo (`.bin` de LFW, CFP-FP, AgeDB-30, CALFW, CPLFW): https://github.com/deepinsight/insightface/blob/master/recognition/_datasets_/README.md
 - LFW: http://vis-www.cs.umass.edu/lfw/

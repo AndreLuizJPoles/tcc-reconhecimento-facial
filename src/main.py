@@ -1,4 +1,4 @@
-"""CLI: enroll, identify, prepare-lfw, train-adapter, evaluate."""
+"""CLI: enroll, identify, prepare-lfw, train-adapter, evaluate, verify."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ import sys
 from pathlib import Path
 
 from src.data.lfw import LFW_ROOT, load_splits, prepare_lfw
+from src.data.verification import (
+    DEFAULT_VERIFICATION_DIR,
+    VERIFICATION_BENCHMARKS,
+    format_dataset_sources,
+    load_aligned_bin,
+    prepare_verification_bins,
+    resolve_benchmark_names,
+)
 from src.evaluation import DEFAULT_THRESHOLD, FaceComparator
 from src.finetuning import (
     DEFAULT_ADAPTER_PATH,
@@ -36,6 +44,7 @@ DEFAULT_JSON_PATH = RESULTS_DIR / "identification.json"
 DEFAULT_FIGURE_PATH = RESULTS_DIR / "identification.png"
 DEFAULT_SPLITS_PATH = LFW_ROOT / "splits.json"
 DEFAULT_METRICS_CSV = RESULTS_DIR / "metrics.csv"
+DEFAULT_VERIFICATION_RESULTS = RESULTS_DIR / "verification"
 
 
 def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
@@ -60,8 +69,8 @@ def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Identificação facial 1:N com ArcFace (InsightFace buffalo_l). "
-            "Galeria local, LFW, adaptador leve e avaliação."
+            "ArcFace (InsightFace buffalo_l): galeria 1:N, adaptador leve e "
+            "verificação 1:1 nos benchmarks InsightFace."
         )
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -215,6 +224,94 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Se informado, fixa o threshold (pula calibração na val).",
     )
     _add_model_adapter_args(evaluate_parser)
+
+    verify_parser = subparsers.add_parser(
+        "verify",
+        help="Verificação 1:1 nos .bin InsightFace (LFW, CFP-FP, AgeDB-30, CALFW, CPLFW).",
+    )
+    verify_parser.add_argument(
+        "--benchmarks",
+        nargs="+",
+        default=list(VERIFICATION_BENCHMARKS),
+        help="Benchmarks: lfw cfp_fp agedb_30 calfw cplfw.",
+    )
+    verify_parser.add_argument(
+        "--data-dir",
+        default=str(DEFAULT_VERIFICATION_DIR),
+        help="Pasta com os .bin (prepare-verification).",
+    )
+    verify_parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_VERIFICATION_RESULTS),
+        help="CSV/JSON por benchmark e tabela consolidada.",
+    )
+    verify_parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="cpu (ctx_id=-1) ou cuda (ctx_id=0).",
+    )
+    verify_parser.add_argument(
+        "--flip",
+        action="store_true",
+        help="Soma embedding original + espelhado e renormaliza (protocolo InsightFace).",
+    )
+    verify_parser.add_argument(
+        "--roc",
+        action="store_true",
+        help="Salva a curva ROC (JSON + PNG) de cada benchmark.",
+    )
+    verify_parser.add_argument("--batch-size", type=int, default=64)
+    verify_parser.add_argument("--n-folds", type=int, default=10)
+    verify_parser.add_argument(
+        "--model",
+        default="arcface",
+        help="Extrator: arcface (implementado). Outros modelos precisam de embed_aligned.",
+    )
+    verify_parser.add_argument(
+        "--adapter",
+        default="none",
+        help="none = buffalo_l puro; ou caminho para results/adapters/*.pt",
+    )
+
+    prepare_verification_parser = subparsers.add_parser(
+        "prepare-verification",
+        help="Baixa ou extrai os .bin de verificação (não versionar).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=format_dataset_sources(),
+    )
+    prepare_verification_parser.add_argument(
+        "--benchmarks",
+        nargs="+",
+        default=list(VERIFICATION_BENCHMARKS),
+        help="Quais .bin preparar. Padrão: os cinco.",
+    )
+    prepare_verification_parser.add_argument(
+        "--output",
+        default=str(DEFAULT_VERIFICATION_DIR),
+        help="Pasta de destino (gitignored).",
+    )
+    prepare_verification_parser.add_argument(
+        "--source",
+        choices=("huggingface", "archive", "local"),
+        default="huggingface",
+        help="huggingface baixa o espelho dos .bin; archive lê zip/tar/pasta; local só confere.",
+    )
+    prepare_verification_parser.add_argument(
+        "--archive",
+        default=None,
+        help="Zip, tar ou pasta do faces_emore / MS1M-RetinaFace. Copia só os .bin.",
+    )
+    prepare_verification_parser.add_argument(
+        "--url-template",
+        default=None,
+        help="URL alternativa com {filename}. Padrão: espelho Hugging Face.",
+    )
+    prepare_verification_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Baixa ou extrai de novo mesmo se o .bin já existir.",
+    )
 
     return parser.parse_args(argv)
 
@@ -572,6 +669,127 @@ def run_evaluate(
     return payload
 
 
+def run_prepare_verification(argv: list[str] | None = None) -> dict:
+    args = parse_args(argv)
+    if args.command != "prepare-verification":
+        raise ValueError("Comando esperado: prepare-verification")
+
+    print(format_dataset_sources())
+    report = prepare_verification_bins(
+        benchmarks=args.benchmarks,
+        output_dir=args.output,
+        source=args.source,
+        archive=args.archive,
+        force=args.force,
+        url_template=args.url_template,
+    )
+    print(f"Benchmarks em: {report['output_dir']} (fonte: {report['source']})")
+    for item in report["files"]:
+        state = "novo" if item["downloaded"] else "já existia"
+        print(
+            f"  {item['name']}: {item['n_pairs']} pares, "
+            f"{item['bytes']} bytes, sha256={item['sha256'][:12]}… ({state})"
+        )
+    return report
+
+
+def run_verify(
+    argv: list[str] | None = None,
+    extractor: FaceEmbedder | None = None,
+) -> dict:
+    args = parse_args(argv)
+    if args.command != "verify":
+        raise ValueError("Comando esperado: verify")
+
+    from src.verification import (
+        evaluate_aligned_benchmark,
+        format_verification_table,
+        save_verification_report,
+        save_verification_summary,
+    )
+
+    names = resolve_benchmark_names(args.benchmarks)
+    data_dir = Path(args.data_dir)
+    missing: list[str] = []
+    paths: dict[str, Path] = {}
+    for name in names:
+        path = data_dir / VERIFICATION_BENCHMARKS[name].filename
+        paths[name] = path
+        if not path.is_file():
+            missing.append(str(path))
+    if missing:
+        raise ValueError(
+            "Benchmarks ausentes:\n- "
+            + "\n- ".join(missing)
+            + "\nRode: python scripts/prepare_verification.py "
+            "(ou python -m src.main prepare-verification)."
+        )
+
+    if extractor is None:
+        args.ctx_id = 0 if args.device == "cuda" else -1
+        extractor = build_extractor(args)
+    if not hasattr(extractor, "embed_aligned"):
+        raise ValueError(
+            f"O modelo {getattr(extractor, 'name', args.model)} não implementa "
+            "embed_aligned. Os .bin já estão alinhados; o detector não entra."
+        )
+
+    model_name = getattr(extractor, "name", args.model)
+    print(
+        f"Verificação 1:1 | modelo={model_name} | device={args.device} | "
+        f"flip={args.flip} | folds={args.n_folds}"
+    )
+    reports = []
+    saved: list[dict[str, str]] = []
+    for name in names:
+        dataset = load_aligned_bin(paths[name], name=name)
+        expected = VERIFICATION_BENCHMARKS[name].n_pairs
+        if dataset.n_pairs != expected:
+            print(
+                f"Aviso: {name} tem {dataset.n_pairs} pares "
+                f"(protocolo padrão: {expected})."
+            )
+        print(f"{name}: {dataset.n_pairs} pares, {dataset.n_images} imagens")
+        report = evaluate_aligned_benchmark(
+            extractor,
+            dataset,
+            flip=args.flip,
+            batch_size=args.batch_size,
+            n_folds=args.n_folds,
+            progress=True,
+            model=str(model_name),
+            device=args.device,
+        )
+        del dataset
+        paths_saved = save_verification_report(
+            report,
+            args.output_dir,
+            save_roc=args.roc,
+        )
+        reports.append(report)
+        saved.append(paths_saved)
+        print(
+            f"{name}: acc {100.0 * report.accuracy_mean:.2f}% "
+            f"± {100.0 * report.accuracy_std:.2f} | "
+            f"AUC {report.auc:.4f} | EER {report.eer:.4f} | "
+            f"TAR@1e-3 {report.tar_at_far.get('1e-03', float('nan')):.4f}"
+        )
+
+    summary_csv, summary_json = save_verification_summary(reports, args.output_dir)
+    print(format_verification_table(reports))
+    print(f"Tabela: {summary_csv}")
+    print(f"JSON: {summary_json}")
+    return {
+        "model": model_name,
+        "device": args.device,
+        "flip": bool(args.flip),
+        "benchmarks": [report.to_dict() for report in reports],
+        "files": saved,
+        "summary_csv": str(summary_csv),
+        "summary_json": str(summary_json),
+    }
+
+
 def run(
     argv: list[str] | None = None,
     extractor: FaceEmbedder | None = None,
@@ -587,6 +805,10 @@ def run(
         return run_train_adapter(argv, extractor=extractor)
     if args.command == "evaluate":
         return run_evaluate(argv, extractor=extractor)
+    if args.command == "prepare-verification":
+        return run_prepare_verification(argv)
+    if args.command == "verify":
+        return run_verify(argv, extractor=extractor)
     raise ValueError(f"Comando desconhecido: {args.command}")
 
 
