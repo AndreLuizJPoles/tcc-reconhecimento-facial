@@ -27,16 +27,19 @@ data/validation/**
 data/test/**
 data/gallery/**
 data/lfw/**
+data/verification/**
 !data/train/.gitkeep
 !data/validation/.gitkeep
 !data/test/.gitkeep
 !data/gallery/.gitkeep
 !data/lfw/.gitkeep
+!data/verification/.gitkeep
 results/gallery.npz
 results/adapters/**
 results/metrics.csv
 results/evaluation_*.csv
 results/evaluation_*.json
+results/verification/**
 
 
 # Sistema

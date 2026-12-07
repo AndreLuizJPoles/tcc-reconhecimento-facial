@@ -1,0 +1,198 @@
+"""CLI verify com embedder falso e .bin sintético (sem buffalo_l)."""
+
+import pickle
+
+import cv2
+import numpy as np
+import pytest
+
+from src.embedders.adapted import AdaptedArcFaceExtractor
+from src.embedders.arcface import ArcFaceExtractor
+from src.finetuning import LinearAdapter
+from src.main import run
+
+
+def _jpeg(color: tuple[int, int, int]) -> bytes:
+    image = np.zeros((112, 112, 3), dtype=np.uint8)
+    image[:, :] = color
+    ok, encoded = cv2.imencode(".jpg", image)
+    assert ok
+    return encoded.tobytes()
+
+
+def _write_lfw_bin(path, n_pairs: int = 20) -> None:
+    bins: list[bytes] = []
+    issame: list[bool] = []
+    same = (30, 40, 200)
+    other = (180, 20, 20)
+    for index in range(n_pairs):
+        if index % 2 == 0:
+            bins.append(_jpeg(same))
+            bins.append(_jpeg(same))
+            issame.append(True)
+        else:
+            bins.append(_jpeg(same))
+            bins.append(_jpeg(other))
+            issame.append(False)
+    path.write_bytes(pickle.dumps((bins, issame)))
+
+
+class _ColorEmbedder:
+    name = "toy"
+
+    def embed_aligned(self, images, *, flip: bool = False, batch_size: int = 32):
+        del flip, batch_size
+        array = np.asarray(images)
+        if array.ndim == 3:
+            array = array[None, ...]
+        color = array.mean(axis=(1, 2)).astype(np.float32)
+        norms = np.linalg.norm(color, axis=1, keepdims=True)
+        return color / np.clip(norms, 1e-8, None)
+
+
+def test_verify_writes_table_and_roc(tmp_path) -> None:
+    data_dir = tmp_path / "verification"
+    data_dir.mkdir()
+    _write_lfw_bin(data_dir / "lfw.bin")
+    output_dir = tmp_path / "results"
+    payload = run(
+        [
+            "verify",
+            "--model",
+            "arcface",
+            "--benchmarks",
+            "lfw",
+            "--data-dir",
+            str(data_dir),
+            "--output-dir",
+            str(output_dir),
+            "--n-folds",
+            "5",
+            "--batch-size",
+            "4",
+            "--roc",
+            "--device",
+            "cpu",
+        ],
+        extractor=_ColorEmbedder(),
+    )
+    assert payload["benchmarks"][0]["accuracy_mean"] == pytest.approx(1.0)
+    assert payload["benchmarks"][0]["auc"] == pytest.approx(1.0)
+    assert (output_dir / "lfw.json").is_file()
+    assert (output_dir / "lfw.csv").is_file()
+    assert (output_dir / "summary.csv").is_file()
+    assert (output_dir / "summary.json").is_file()
+    assert (output_dir / "lfw_roc.json").is_file()
+    assert (output_dir / "lfw_roc.png").is_file()
+    summary = (output_dir / "summary.csv").read_text(encoding="utf-8")
+    assert "lfw" in summary
+    assert "accuracy_mean" in summary
+
+
+def test_verify_missing_bin_names_prepare(tmp_path) -> None:
+    with pytest.raises(ValueError, match="ausentes"):
+        run(
+            [
+                "verify",
+                "--benchmarks",
+                "lfw",
+                "cplfw",
+                "--data-dir",
+                str(tmp_path),
+            ],
+            extractor=_ColorEmbedder(),
+        )
+
+
+def test_embed_aligned_skips_detector_and_sums_flip() -> None:
+    class _Recognition:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def get_feat(self, imgs):
+            self.calls.append(len(imgs))
+            rows = []
+            for image in imgs:
+                half = image.shape[1] // 2
+                rows.append(
+                    [
+                        1.0 + float(image[:, :half, 0].mean()),
+                        float(image[:, half:, 0].mean()),
+                    ]
+                )
+            return np.asarray(rows, dtype=np.float32)
+
+    recognition = _Recognition()
+    extractor = ArcFaceExtractor(recognition=recognition)
+    image = np.zeros((112, 112, 3), dtype=np.uint8)
+    image[:, :56, 0] = 200
+    image[:, 56:, 0] = 10
+    single = extractor.embed_aligned(image, flip=False)
+    assert single.shape == (1, 2)
+    assert np.isclose(np.linalg.norm(single), 1.0)
+
+    seen = recognition.calls
+    recognition.calls = []
+    flipped = extractor.embed_aligned([image, image], flip=True, batch_size=8)
+    raw = _Recognition().get_feat([image])[0]
+    raw_flip = _Recognition().get_feat([cv2.flip(image, 1)])[0]
+    expected = raw + raw_flip
+    expected = expected / np.linalg.norm(expected)
+    assert flipped.shape == (2, 2)
+    assert flipped[0] == pytest.approx(expected, abs=1e-5)
+    assert flipped[1] == pytest.approx(expected, abs=1e-5)
+    # Um lote, duas chamadas (original + espelho). O detector não entra.
+    assert recognition.calls == [2, 2]
+    assert seen == [1]
+
+    batched = ArcFaceExtractor(recognition=_Recognition())
+    count = _Recognition()
+    batched._recognition = count
+    out = batched.embed_aligned(np.zeros((5, 8, 8, 3), dtype=np.uint8), batch_size=2)
+    assert out.shape == (5, 2)
+    assert count.calls == [2, 2, 1]
+    assert np.allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-5)
+
+
+def test_embed_aligned_requires_recognition_model() -> None:
+    from unittest.mock import MagicMock
+
+    extractor = ArcFaceExtractor(app=MagicMock())
+    with pytest.raises(RuntimeError, match="reconhecimento"):
+        extractor.embed_aligned(np.zeros((1, 16, 16, 3), dtype=np.uint8))
+
+
+def test_embed_aligned_passes_bgr_through() -> None:
+    captured: list[np.ndarray] = []
+
+    class _Capture:
+        def get_feat(self, imgs):
+            captured.extend(np.asarray(image) for image in imgs)
+            return np.ones((len(imgs), 4), dtype=np.float32)
+
+    image = np.zeros((12, 12, 3), dtype=np.uint8)
+    image[:, :, 0] = 7
+    image[:, :, 1] = 8
+    image[:, :, 2] = 9
+    extractor = ArcFaceExtractor(recognition=_Capture())
+    extractor.embed_aligned(image[None, ...])
+    assert captured[0][:, :, 0].mean() == pytest.approx(7)
+    assert captured[0][:, :, 2].mean() == pytest.approx(9)
+
+
+def test_adapted_embed_aligned_is_l2(tmp_path) -> None:
+    del tmp_path
+
+    class _Ones:
+        def get_feat(self, imgs):
+            return np.ones((len(imgs), 8), dtype=np.float32)
+
+    base = ArcFaceExtractor(recognition=_Ones())
+    adapted = AdaptedArcFaceExtractor(
+        base=base,
+        adapter=LinearAdapter(dim=8),
+        device="cpu",
+    )
+    output = adapted.embed_aligned(np.zeros((2, 112, 112, 3), dtype=np.uint8))
+    assert output.shape == (2, 8)
+    assert np.allclose(np.linalg.norm(output, axis=1), 1.0, atol=1e-5)

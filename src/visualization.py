@@ -87,3 +87,31 @@ def save_identification_figure(
     figure.savefig(output, dpi=120, bbox_inches="tight")
     plt.close(figure)
     return output
+
+
+def save_roc_curve(
+    fpr: np.ndarray,
+    tpr: np.ndarray,
+    output_path: str | Path,
+    *,
+    title: str,
+    auc: float | None = None,
+) -> Path:
+    """Salva a curva ROC (FAR x TAR) de um benchmark de verificação."""
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(5.2, 5.2))
+    label = "ROC" if auc is None else f"ROC (AUC={auc:.4f})"
+    axis.plot(np.asarray(fpr), np.asarray(tpr), label=label, color="#1f4e79")
+    axis.plot([0.0, 1.0], [0.0, 1.0], linestyle="--", color="gray", linewidth=1)
+    axis.set_xlabel("FAR")
+    axis.set_ylabel("TAR")
+    axis.set_title(title)
+    axis.set_xlim(0.0, 1.0)
+    axis.set_ylim(0.0, 1.0)
+    axis.legend(loc="lower right")
+    axis.grid(True, linestyle=":", linewidth=0.6)
+    figure.tight_layout()
+    figure.savefig(output, dpi=120)
+    plt.close(figure)
+    return output
