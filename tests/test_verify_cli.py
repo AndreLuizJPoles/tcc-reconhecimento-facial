@@ -1,5 +1,6 @@
 """CLI verify com embedder falso e .bin sintético (sem buffalo_l)."""
 
+import json
 import pickle
 
 import cv2
@@ -10,6 +11,8 @@ from src.embedders.adapted import AdaptedArcFaceExtractor
 from src.embedders.arcface import ArcFaceExtractor
 from src.finetuning import LinearAdapter
 from src.main import run
+from src.metrics import VerificationReport
+from src.verification import save_verification_report, save_verification_summary
 
 
 def _jpeg(color: tuple[int, int, int]) -> bytes:
@@ -78,15 +81,83 @@ def test_verify_writes_table_and_roc(tmp_path) -> None:
     )
     assert payload["benchmarks"][0]["accuracy_mean"] == pytest.approx(1.0)
     assert payload["benchmarks"][0]["auc"] == pytest.approx(1.0)
-    assert (output_dir / "lfw.json").is_file()
-    assert (output_dir / "lfw.csv").is_file()
-    assert (output_dir / "summary.csv").is_file()
-    assert (output_dir / "summary.json").is_file()
-    assert (output_dir / "lfw_roc.json").is_file()
-    assert (output_dir / "lfw_roc.png").is_file()
-    summary = (output_dir / "summary.csv").read_text(encoding="utf-8")
+    model_dir = output_dir / "toy"
+    assert (model_dir / "lfw.json").is_file()
+    assert (model_dir / "lfw.csv").is_file()
+    assert (model_dir / "summary.csv").is_file()
+    assert (model_dir / "summary.json").is_file()
+    assert (model_dir / "lfw_roc.json").is_file()
+    assert (model_dir / "lfw_roc.png").is_file()
+    summary = (model_dir / "summary.csv").read_text(encoding="utf-8")
     assert "lfw" in summary
     assert "accuracy_mean" in summary
+
+
+def _report(name: str, accuracy: float, model: str = "arcface") -> VerificationReport:
+    return VerificationReport(
+        accuracy_mean=accuracy,
+        accuracy_std=0.0,
+        fold_accuracies=[accuracy, accuracy],
+        fold_thresholds=[0.2, 0.2],
+        auc=accuracy,
+        eer=0.0,
+        eer_threshold=0.2,
+        tar_at_far={"1e-02": 1.0, "1e-03": 1.0, "1e-04": 1.0},
+        far_at_target={"1e-02": 0.0, "1e-03": 0.0, "1e-04": 0.0},
+        best_threshold=0.2,
+        best_threshold_mean=0.2,
+        best_threshold_std=0.0,
+        n_pairs=4,
+        n_genuine=2,
+        n_impostor=2,
+        n_folds=2,
+        benchmark=name,
+        model=model,
+        flip=True,
+        device="cpu",
+        batch_size=4,
+        embed_seconds=1.0,
+    )
+
+
+def test_summary_keeps_other_benchmarks_and_models(tmp_path) -> None:
+    lfw = _report("lfw", 0.99)
+    save_verification_report(lfw, tmp_path)
+    save_verification_summary([lfw], tmp_path)
+
+    cfp = _report("cfp_fp", 0.97)
+    save_verification_report(cfp, tmp_path)
+    summary_csv, summary_json = save_verification_summary([cfp], tmp_path)
+    payload = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert [item["benchmark"] for item in payload] == ["lfw", "cfp_fp"]
+    assert payload[0]["accuracy_mean"] == pytest.approx(0.99)
+    assert "lfw" in summary_csv.read_text(encoding="utf-8")
+    assert summary_csv.parent == tmp_path / "arcface"
+
+    overwritten = _report("lfw", 0.5)
+    save_verification_report(overwritten, tmp_path)
+    _, summary_json = save_verification_summary([overwritten], tmp_path)
+    by_name = {
+        item["benchmark"]: item
+        for item in json.loads(summary_json.read_text(encoding="utf-8"))
+    }
+    assert by_name["lfw"]["accuracy_mean"] == pytest.approx(0.5)
+    assert by_name["cfp_fp"]["accuracy_mean"] == pytest.approx(0.97)
+    assert json.loads((tmp_path / "arcface" / "lfw.json").read_text(encoding="utf-8"))[
+        "accuracy_mean"
+    ] == pytest.approx(0.5)
+
+    other = _report("lfw", 0.1, model="auraface")
+    save_verification_report(other, tmp_path)
+    save_verification_summary([other], tmp_path)
+    assert json.loads((tmp_path / "arcface" / "lfw.json").read_text(encoding="utf-8"))[
+        "accuracy_mean"
+    ] == pytest.approx(0.5)
+    assert json.loads((tmp_path / "auraface" / "lfw.json").read_text(encoding="utf-8"))[
+        "accuracy_mean"
+    ] == pytest.approx(0.1)
+    aura = json.loads((tmp_path / "auraface" / "summary.json").read_text(encoding="utf-8"))
+    assert [item["benchmark"] for item in aura] == ["lfw"]
 
 
 def test_verify_missing_bin_names_prepare(tmp_path) -> None:
