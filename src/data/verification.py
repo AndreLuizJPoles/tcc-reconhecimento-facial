@@ -9,6 +9,11 @@ não baixa o treino.
 
 O loader devolve imagens **BGR uint8** (``cv2.imdecode``). O reconhecimento
 do buffalo_l espera BGR e faz ``swapRB`` sozinho.
+
+O LFW guarda cada JPEG como ``bytes``. CFP-FP, AgeDB-30, CALFW e CPLFW
+guardam o mesmo JPEG como ``ndarray`` uint8 de shape ``(N, 1)`` ou ``(N,)``.
+Os dois formatos passam por ``cv2.imdecode`` quando os bytes começam com
+assinatura JPEG ou PNG.
 """
 
 from __future__ import annotations
@@ -171,6 +176,12 @@ def _as_encoded_bytes(item: object) -> bytes | None:
         return bytes(item)
     if isinstance(item, str):
         return item.encode("latin1")
+    if isinstance(item, np.ndarray) and item.dtype == np.uint8 and item.size >= 4:
+        # Alguns .bin (CFP-FP, AgeDB-30, CALFW, CPLFW) guardam o JPEG como
+        # ndarray uint8 (N, 1) ou (N,), e não como bytes.
+        raw = np.ascontiguousarray(item).tobytes()
+        if raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n":
+            return raw
     return None
 
 

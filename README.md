@@ -150,7 +150,13 @@ python -m src.main verify --model arcface --benchmarks lfw --device cpu --flip -
 
 `--device cuda` usa a GPU do ONNX (`ctx_id=0`; precisa de `onnxruntime-gpu`). `--flip` é o protocolo com que o InsightFace publica a tabela do `buffalo_l`: LFW 99,83%, CFP-FP 99,33%, AgeDB-30 98,23% ([model zoo](https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md)). CALFW e CPLFW não estão nessa tabela.
 
-Saídas em `results/verification/` (também gitignored): um CSV e um JSON por benchmark, `summary.csv` / `summary.json` com a tabela, e, com `--roc`, a curva em PNG e os pontos em JSON. Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
+Saídas em `results/verification/<modelo>/`. O nome do modelo separa as rodadas, então `results/verification/arcface/cfp_fp.json` não é sobrescrito por outro extrator. Uma nova rodada do mesmo modelo e da mesma base regrava o JSON e o CSV daquela base. Com `--roc`, a curva também é regravada (`<base>_roc.json` e `<base>_roc.png`).
+
+O `summary.csv` / `summary.json` não fica só com os benchmarks da execução atual. Depois de gravar os arquivos da rodada, o resumo é remontado a partir dos JSON por base que já estão na pasta do modelo, na ordem lfw, cfp_fp, agedb_30, calfw, cplfw. Rodar só o LFW deixa as outras bases no resumo.
+
+Entram no Git: esses JSON, CSV e PNG. Continuam de fora: os `.bin` em `data/verification/`, embeddings (`*.npy`, `*.npz`), `results/gallery.npz`, `results/adapters/**` e imagens pessoais.
+
+Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
 
 ### Para plugar AuraFace ou AdaFace
 
@@ -179,7 +185,7 @@ Cobertura: factory/protocolo, adaptador 512→512 + L2, métricas 1:N e verifica
 - Os números do model zoo do `buffalo_l` usam `--flip`; sem a flag a acurácia costuma ficar um pouco abaixo
 - Threshold do `identify` manual continua podendo ser passado na mão; no `evaluate` ele vem da val
 - Qualidade depende da detecção/alinhamento do `buffalo_l`
-- Índice `results/gallery.npz` e checkpoints do adaptador não devem ir para o GitHub
+- Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo
 
 ## Referências
 

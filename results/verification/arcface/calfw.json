@@ -1,0 +1,58 @@
+{
+  "benchmark": "calfw",
+  "model": "arcface",
+  "flip": true,
+  "device": "cpu",
+  "batch_size": 64,
+  "protocol": "10-fold (KFold shuffle=False): o limiar maximiza a acur\u00e1cia nos 9 folds e a acur\u00e1cia \u00e9 medida no fold restante; reporta-se m\u00e9dia e desvio-padr\u00e3o (populacional, como no InsightFace). Similaridade de cosseno em embeddings L2; par \u00e9 match se score >= limiar. TAR@FAR: limiar = quantil (1 - FAR) dos impostores de treino, TAR nos genu\u00ednos do fold de teste.",
+  "similarity": "cosine",
+  "n_pairs": 6000,
+  "n_genuine": 3000,
+  "n_impostor": 3000,
+  "n_folds": 10,
+  "accuracy_mean": 0.9596666666666666,
+  "accuracy_std": 0.011590225767142479,
+  "accuracy_percent": 95.96666666666665,
+  "accuracy_std_percent": 1.159022576714248,
+  "fold_accuracies": [
+    0.9666666666666667,
+    0.9416666666666667,
+    0.965,
+    0.955,
+    0.9433333333333334,
+    0.9766666666666667,
+    0.9766666666666667,
+    0.9633333333333334,
+    0.955,
+    0.9533333333333334
+  ],
+  "fold_thresholds": [
+    0.22950050754886261,
+    0.22950050754886261,
+    0.22950050754886261,
+    0.22950050754886261,
+    0.19242437917736144,
+    0.22950050754886261,
+    0.22950050754886261,
+    0.17566245648625356,
+    0.17569395616411726,
+    0.23004677737597193
+  ],
+  "auc": 0.9775503333333333,
+  "eer": 0.058666666666666645,
+  "eer_threshold": 0.1121725768278508,
+  "tar_at_far": {
+    "1e-02": 0.9313333333333332,
+    "1e-03": 0.9226666666666666,
+    "1e-04": 0.9033333333333333
+  },
+  "far_at_target": {
+    "1e-02": 0.010666666666666668,
+    "1e-03": 0.0013333333333333335,
+    "1e-04": 0.0003333333333333334
+  },
+  "best_threshold": 0.22950050754886261,
+  "best_threshold_mean": 0.215083061449688,
+  "best_threshold_std": 0.022561008177068086,
+  "embed_seconds": 844.4188402469999
+}

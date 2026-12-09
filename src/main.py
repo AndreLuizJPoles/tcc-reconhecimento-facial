@@ -243,7 +243,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     verify_parser.add_argument(
         "--output-dir",
         default=str(DEFAULT_VERIFICATION_RESULTS),
-        help="CSV/JSON por benchmark e tabela consolidada.",
+        help=(
+            "Pasta dos resultados. Cada modelo grava em <output-dir>/<modelo>/ "
+            "(JSON e CSV por base, ROC e summary remontado)."
+        ),
     )
     verify_parser.add_argument(
         "--device",
@@ -704,6 +707,7 @@ def run_verify(
     from src.verification import (
         evaluate_aligned_benchmark,
         format_verification_table,
+        load_saved_benchmark_payloads,
         save_verification_report,
         save_verification_summary,
     )
@@ -776,7 +780,8 @@ def run_verify(
         )
 
     summary_csv, summary_json = save_verification_summary(reports, args.output_dir)
-    print(format_verification_table(reports))
+    merged = load_saved_benchmark_payloads(summary_csv.parent)
+    print(format_verification_table(merged))
     print(f"Tabela: {summary_csv}")
     print(f"JSON: {summary_json}")
     return {

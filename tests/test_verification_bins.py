@@ -90,6 +90,23 @@ def test_load_accepts_swapped_tuple_and_numeric_labels(tmp_path) -> None:
     assert dataset.issame.tolist() == issame
 
 
+def test_load_jpeg_stored_as_uint8_ndarray(tmp_path) -> None:
+    """CFP-FP, AgeDB-30, CALFW e CPLFW guardam o JPEG como ndarray uint8."""
+    encoded = _jpeg((255, 0, 0))
+    flat = np.frombuffer(encoded, dtype=np.uint8).copy()
+    column = flat.reshape(-1, 1)
+    path = tmp_path / "cfp_fp.bin"
+    path.write_bytes(pickle.dumps(([column, flat], [True]), protocol=pickle.HIGHEST_PROTOCOL))
+    dataset = load_aligned_bin(path, name="cfp_fp")
+    assert dataset.n_pairs == 1
+    assert dataset.images.shape == (2, 112, 112, 3)
+    assert dataset.images.dtype == np.uint8
+    for image in dataset.images:
+        assert int(image[0, 0, 0]) > 200
+        assert int(image[0, 0, 1]) < 30
+        assert int(image[0, 0, 2]) < 30
+
+
 def test_load_rgb_ndarray_converts_to_bgr(tmp_path) -> None:
     rgb = np.zeros((112, 112, 3), dtype=np.uint8)
     rgb[:, :, 0] = 255  # R
