@@ -51,12 +51,12 @@ def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default="arcface",
-        help="Extrator: arcface (buffalo_l) ou auraface (glintr100+YuNet); cosface é stub.",
+        help="Extrator: arcface (implementado), cosface/auraface (stubs).",
     )
     parser.add_argument(
         "--adapter",
         default="none",
-        help="none = modelo puro; ou caminho para results/adapters/*.pt (só ArcFace).",
+        help="none = buffalo_l puro; ou caminho para results/adapters/*.pt",
     )
     parser.add_argument(
         "--ctx-id",
@@ -69,8 +69,8 @@ def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "ArcFace (buffalo_l) e AuraFace (glintr100 + YuNet): galeria 1:N, "
-            "adaptador leve e verificação 1:1 nos benchmarks InsightFace."
+            "ArcFace (InsightFace buffalo_l): galeria 1:N, adaptador leve e "
+            "verificação 1:1 nos benchmarks InsightFace."
         )
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -269,12 +269,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     verify_parser.add_argument(
         "--model",
         default="arcface",
-        help="Extrator: arcface ou auraface (ambos com embed_aligned).",
+        help="Extrator: arcface (implementado). Outros modelos precisam de embed_aligned.",
     )
     verify_parser.add_argument(
         "--adapter",
         default="none",
-        help="none = modelo puro; ou caminho para results/adapters/*.pt (só ArcFace).",
+        help="none = buffalo_l puro; ou caminho para results/adapters/*.pt",
     )
 
     prepare_verification_parser = subparsers.add_parser(

@@ -31,40 +31,6 @@ def test_cosface_stub_raises_not_implemented() -> None:
         get_embedder(model_name="cosface")
 
 
-def test_auraface_factory_passes_paths_and_det_size(monkeypatch) -> None:
-    captured = {}
-
-    class FakeAuraFaceExtractor:
-        name = "auraface"
-
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setattr(
-        "src.embedders.auraface.AuraFaceExtractor", FakeAuraFaceExtractor
-    )
-    embedder = get_embedder(
-        model_name="auraface",
-        det_size=(320, 240),
-        auraface_model_path="aura.onnx",
-        yunet_model_path="yunet.onnx",
-    )
-    assert isinstance(embedder, FakeAuraFaceExtractor)
-    assert embedder.name == "auraface"
-    assert captured["det_size"] == (320, 240)
-    assert captured["auraface_model_path"] == "aura.onnx"
-    assert captured["yunet_model_path"] == "yunet.onnx"
-
-
-def test_auraface_missing_models_raise_file_not_found(tmp_path) -> None:
-    with pytest.raises(FileNotFoundError, match="AuraFace"):
-        get_embedder(
-            model_name="auraface",
-            auraface_model_path=tmp_path / "nao-existe.onnx",
-            yunet_model_path=tmp_path / "yunet.onnx",
-        )
-
-
-def test_auraface_rejects_linear_adapter() -> None:
-    with pytest.raises(ValueError, match="adaptador"):
-        get_embedder(model_name="auraface", adapter="results/adapters/x.pt")
+def test_auraface_stub_raises_not_implemented() -> None:
+    with pytest.raises(NotImplementedError, match="AuraFace"):
+        get_embedder(model_name="auraface")
