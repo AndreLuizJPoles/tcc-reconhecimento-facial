@@ -1,4 +1,4 @@
-"""Extratores de embedding facial (ArcFace implementado; demais só stubs)."""
+"""Extratores de embedding facial (ArcFace e AuraFace implementados; CosFace e um stub)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def __getattr__(name: str) -> Any:
 
         return CosFaceExtractor
     if name == "AuraFaceExtractor":
-        from src.embedders.stubs import AuraFaceExtractor
+        from src.embedders.auraface import AuraFaceExtractor
 
         return AuraFaceExtractor
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

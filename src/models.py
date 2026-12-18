@@ -32,7 +32,7 @@ def l2_normalize(vector: np.ndarray) -> np.ndarray:
 
 
 SUPPORTED_MODELS = ("arcface", "cosface", "auraface")
-IMPLEMENTED_MODELS = ("arcface",)
+IMPLEMENTED_MODELS = ("arcface", "auraface")
 
 
 def get_embedder(
@@ -43,11 +43,17 @@ def get_embedder(
     app: Any | None = None,
     **kwargs: Any,
 ) -> FaceEmbedder:
-    """Factory de extratores. Só ArcFace está implementado de fato.
+    """Factory de extratores.
+
+    Modelos implementados: ``arcface`` (InsightFace buffalo_l) e ``auraface``
+    (glintr100 + YuNet). ``cosface`` continua stub.
 
     adapter:
-      - None / "none" / "" → buffalo_l puro
-      - caminho .pt → AdaptedArcFaceExtractor com LinearAdapter
+      - None / "none" / "" → modelo puro
+      - caminho .pt → AdaptedArcFaceExtractor com LinearAdapter (só ArcFace)
+
+    ``ctx_id`` é do InsightFace; AuraFace escolhe CUDA/DML/CPU pelo
+    ``onnxruntime`` disponível (dá para fixar com ``providers`` em kwargs).
     """
     from src.embedders.arcface import ArcFaceExtractor
 
@@ -60,15 +66,20 @@ def get_embedder(
         return CosFaceExtractor(ctx_id=ctx_id, det_size=det_size, **kwargs)
 
     if name == "auraface":
-        from src.embedders.stubs import AuraFaceExtractor
+        from src.embedders.auraface import AuraFaceExtractor
 
-        return AuraFaceExtractor(ctx_id=ctx_id, det_size=det_size, **kwargs)
+        if adapter_arg is not None:
+            raise ValueError(
+                "O adaptador linear só existe para ArcFace. "
+                "Use --model arcface --adapter ... ou --model auraface --adapter none."
+            )
+        return AuraFaceExtractor(det_size=det_size, **kwargs)
 
     if name != "arcface":
         raise ValueError(
             f"Modelo desconhecido: {model_name!r}. "
             f"Suportados: {', '.join(SUPPORTED_MODELS)} "
-            f"(implementado: {', '.join(IMPLEMENTED_MODELS)})."
+            f"(implementados: {', '.join(IMPLEMENTED_MODELS)})."
         )
 
     buffalo_name = kwargs.pop("buffalo_name", "buffalo_l")
