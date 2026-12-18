@@ -11,6 +11,7 @@ env/
 .insightface/
 ~/.insightface/
 models/
+Models/
 *.onnx
 
 # Resultados gerados (não versionar embeddings nem imagens pessoais)
