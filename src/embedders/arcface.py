@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -11,6 +12,8 @@ import numpy as np
 from src.embedders.aligned import coerce_bgr_images, l2_normalize_rows
 from src.models import FaceDetection, l2_normalize
 from src.preprocessing import validate_image_array
+
+logger = logging.getLogger(__name__)
 
 
 def _recognition_from_app(app: object | None) -> Any | None:
@@ -46,12 +49,24 @@ class ArcFaceExtractor:
         app: Any | None = None,
         recognition: Any | None = None,
     ) -> None:
+        self.device_info = (
+            "cuda (ctx_id=0)" if ctx_id >= 0 else "cpu (ctx_id=-1)"
+        )
         self._recognition = (
             recognition if recognition is not None else _recognition_from_app(app)
         )
         if app is not None or recognition is not None:
             self._app = app
             return
+
+        if ctx_id >= 0:
+            try:
+                import onnxruntime as ort
+
+                if hasattr(ort, "preload_dlls"):
+                    ort.preload_dlls()
+            except Exception as exc:  # pragma: no cover - depende do ambiente CUDA
+                logger.warning("Falha ao preload_dlls: %s", exc)
 
         from insightface.app import FaceAnalysis
 
@@ -62,6 +77,11 @@ class ArcFaceExtractor:
             raise RuntimeError(
                 "O pacote buffalo_l não trouxe o modelo de reconhecimento."
             )
+        session = getattr(self._recognition, "session", None)
+        if session is not None and hasattr(session, "get_providers"):
+            providers = tuple(session.get_providers())
+            primary = "cuda" if "CUDAExecutionProvider" in providers else "cpu"
+            self.device_info = f"{primary} ({', '.join(providers)})"
 
     def extract(self, image: np.ndarray) -> list[FaceDetection]:
         validated = validate_image_array(image)

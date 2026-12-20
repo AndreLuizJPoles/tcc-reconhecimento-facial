@@ -160,6 +160,44 @@ def test_summary_keeps_other_benchmarks_and_models(tmp_path) -> None:
     assert [item["benchmark"] for item in aura] == ["lfw"]
 
 
+class _DeviceEmbedder(_ColorEmbedder):
+    device_info = "cuda (CUDAExecutionProvider, CPUExecutionProvider)"
+
+
+def test_verify_records_effective_device_not_request(tmp_path) -> None:
+    data_dir = tmp_path / "verification"
+    data_dir.mkdir()
+    _write_lfw_bin(data_dir / "lfw.bin")
+    output_dir = tmp_path / "results"
+
+    payload = run(
+        [
+            "verify",
+            "--benchmarks",
+            "lfw",
+            "--data-dir",
+            str(data_dir),
+            "--output-dir",
+            str(output_dir),
+            "--n-folds",
+            "5",
+            "--batch-size",
+            "4",
+            "--device",
+            "cpu",
+        ],
+        extractor=_DeviceEmbedder(),
+    )
+
+    expected = _DeviceEmbedder.device_info
+    assert payload["device"] == expected
+    assert payload["benchmarks"][0]["device"] == expected
+    saved = json.loads(
+        (output_dir / "toy" / "lfw.json").read_text(encoding="utf-8")
+    )
+    assert saved["device"] == expected
+
+
 def test_verify_missing_bin_names_prepare(tmp_path) -> None:
     with pytest.raises(ValueError, match="ausentes"):
         run(

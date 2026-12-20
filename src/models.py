@@ -35,12 +35,64 @@ SUPPORTED_MODELS = ("arcface", "cosface", "auraface")
 IMPLEMENTED_MODELS = ("arcface", "auraface")
 
 
+def available_providers() -> tuple[str, ...]:
+    """Execution providers reais do ONNX Runtime instalado (vazio se ausente)."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return ()
+    return tuple(ort.get_available_providers())
+
+
+def resolve_device(
+    device: str | None = None,
+    *,
+    ctx_id: int = -1,
+    providers: list[str] | None = None,
+) -> tuple[int, list[str] | None]:
+    """Traduz ``--device`` para ctx_id (ArcFace) e providers (AuraFace).
+
+    ``auto`` usa CUDA quando o runtime a oferece e cai para CPU com aviso.
+    ``cpu`` fixa CPU; ``cuda`` exige CUDAExecutionProvider e falha com mensagem
+    clara se o pacote GPU nao estiver instalado. ``--ctx-id`` segue valendo
+    como legado quando ``--device`` nao foi pedido.
+    """
+    import warnings
+
+    if device is None:
+        return ctx_id, providers
+
+    choice = str(device).strip().lower()
+    if choice in ("", "auto"):
+        if ctx_id != -1:
+            return ctx_id, providers or (
+                ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                if ctx_id >= 0
+                else ["CPUExecutionProvider"]
+            )
+        has_cuda = "CUDAExecutionProvider" in available_providers()
+        if has_cuda:
+            return (0, ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        warnings.warn(
+            "GPU/CUDA indisponível; device=auto usando CPU. "
+            "Para forçar GPU use --device cuda (exige onnxruntime-gpu).",
+            stacklevel=2,
+        )
+        return (-1, None)
+    if choice == "cpu":
+        return -1, ["CPUExecutionProvider"]
+    if choice == "cuda":
+        return 0, ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    raise ValueError(f"device desconhecido: {device!r}. Use cpu, cuda ou auto.")
+
+
 def get_embedder(
     model_name: str = "arcface",
     adapter: str | Path | None = None,
     ctx_id: int = -1,
     det_size: tuple[int, int] = (640, 640),
     app: Any | None = None,
+    providers: list[str] | None = None,
     **kwargs: Any,
 ) -> FaceEmbedder:
     """Factory de extratores.
@@ -52,8 +104,10 @@ def get_embedder(
       - None / "none" / "" → modelo puro
       - caminho .pt → AdaptedArcFaceExtractor com LinearAdapter (só ArcFace)
 
-    ``ctx_id`` é do InsightFace; AuraFace escolhe CUDA/DML/CPU pelo
-    ``onnxruntime`` disponível (dá para fixar com ``providers`` em kwargs).
+    ``ctx_id``: no ArcFace é o do InsightFace (-1 CPU, 0 GPU). No AuraFace,
+    ``ctx_id >= 0`` pede CUDA e ``ctx_id == -1`` escolhe CUDA/DML/CPU conforme
+    o ``onnxruntime`` disponível; ``providers`` (só AuraFace) fixa a lista de
+    execution providers, p.ex. ``["CPUExecutionProvider"]``.
     """
     from src.embedders.arcface import ArcFaceExtractor
 
@@ -73,7 +127,12 @@ def get_embedder(
                 "O adaptador linear só existe para ArcFace. "
                 "Use --model arcface --adapter ... ou --model auraface --adapter none."
             )
-        return AuraFaceExtractor(det_size=det_size, **kwargs)
+        return AuraFaceExtractor(
+            det_size=det_size,
+            ctx_id=ctx_id,
+            providers=providers,
+            **kwargs,
+        )
 
     if name != "arcface":
         raise ValueError(

@@ -33,7 +33,7 @@ from src.metrics import (
     save_metrics_summary,
 )
 from src.embedders.base import FaceEmbedder
-from src.models import FaceDetection, get_embedder
+from src.models import FaceDetection, get_embedder, resolve_device
 from src.preprocessing import ImageLoadError, load_image
 from src.visualization import save_identification_figure
 
@@ -59,10 +59,19 @@ def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
         help="none = modelo puro; ou caminho para results/adapters/*.pt (só ArcFace).",
     )
     parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda", "auto"),
+        default="auto",
+        help=(
+            "cpu força CPU nos dois modelos; cuda pede GPU; auto usa GPU se "
+            "haver e cai para CPU com aviso no resultado."
+        ),
+    )
+    parser.add_argument(
         "--ctx-id",
         type=int,
         default=-1,
-        help="InsightFace ctx_id (-1 CPU, 0 GPU).",
+        help="Legado InsightFace: -1 CPU, 0 GPU. Use --device para os dois modelos.",
     )
 
 
@@ -185,11 +194,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     train_parser.add_argument("--epochs", type=int, default=20)
     train_parser.add_argument("--batch-size", type=int, default=64)
     train_parser.add_argument("--lr", type=float, default=1e-3)
-    train_parser.add_argument(
-        "--device",
-        default="auto",
-        help="cuda, cpu ou auto (usa GPU se disponível).",
-    )
     train_parser.add_argument("--seed", type=int, default=42)
     _add_model_adapter_args(train_parser)
 
@@ -250,9 +254,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     verify_parser.add_argument(
         "--device",
-        choices=("cpu", "cuda"),
-        default="cpu",
-        help="cpu (ctx_id=-1) ou cuda (ctx_id=0).",
+        choices=("cpu", "cuda", "auto"),
+        default="auto",
+        help=(
+            "cpu força CPUExecutionProvider/ctx_id=-1; cuda pede "
+            "CUDAExecutionProvider/ctx_id=0; auto escolhe GPU se houver."
+        ),
     )
     verify_parser.add_argument(
         "--flip",
@@ -322,8 +329,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def build_extractor(args: argparse.Namespace) -> FaceEmbedder:
     adapter = getattr(args, "adapter", "none")
     model = getattr(args, "model", "arcface")
-    ctx_id = getattr(args, "ctx_id", -1)
-    return get_embedder(model_name=model, adapter=adapter, ctx_id=ctx_id)
+    ctx_id, providers = resolve_device(
+        getattr(args, "device", None),
+        ctx_id=getattr(args, "ctx_id", -1),
+        providers=getattr(args, "providers", None),
+    )
+    return get_embedder(
+        model_name=model,
+        adapter=adapter,
+        ctx_id=ctx_id,
+        providers=providers,
+    )
 
 
 def select_face(
@@ -730,7 +746,6 @@ def run_verify(
         )
 
     if extractor is None:
-        args.ctx_id = 0 if args.device == "cuda" else -1
         extractor = build_extractor(args)
     if not hasattr(extractor, "embed_aligned"):
         raise ValueError(
@@ -739,8 +754,9 @@ def run_verify(
         )
 
     model_name = getattr(extractor, "name", args.model)
+    effective_device = str(getattr(extractor, "device_info", None) or args.device)
     print(
-        f"Verificação 1:1 | modelo={model_name} | device={args.device} | "
+        f"Verificação 1:1 | modelo={model_name} | device={effective_device} | "
         f"flip={args.flip} | folds={args.n_folds}"
     )
     reports = []
@@ -762,7 +778,7 @@ def run_verify(
             n_folds=args.n_folds,
             progress=True,
             model=str(model_name),
-            device=args.device,
+            device=effective_device,
         )
         del dataset
         paths_saved = save_verification_report(
@@ -786,7 +802,7 @@ def run_verify(
     print(f"JSON: {summary_json}")
     return {
         "model": model_name,
-        "device": args.device,
+        "device": effective_device,
         "flip": bool(args.flip),
         "benchmarks": [report.to_dict() for report in reports],
         "files": saved,

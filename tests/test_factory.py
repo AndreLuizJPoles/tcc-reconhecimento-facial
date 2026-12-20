@@ -56,6 +56,27 @@ def test_auraface_factory_passes_paths_and_det_size(monkeypatch) -> None:
     assert captured["yunet_model_path"] == "yunet.onnx"
 
 
+def test_auraface_factory_passes_ctx_id_and_providers(monkeypatch) -> None:
+    captured = {}
+
+    class FakeAuraFaceExtractor:
+        name = "auraface"
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "src.embedders.auraface.AuraFaceExtractor", FakeAuraFaceExtractor
+    )
+    get_embedder(
+        model_name="auraface",
+        ctx_id=0,
+        providers=["CPUExecutionProvider"],
+    )
+    assert captured["ctx_id"] == 0
+    assert captured["providers"] == ["CPUExecutionProvider"]
+
+
 def test_auraface_missing_models_raise_file_not_found(tmp_path) -> None:
     with pytest.raises(FileNotFoundError, match="AuraFace"):
         get_embedder(

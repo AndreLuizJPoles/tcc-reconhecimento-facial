@@ -8,8 +8,13 @@ Dois caminhos, como o resto do projeto:
 - ``embed_aligned``: faces já alinhadas em 112x112 (benchmarks ``.bin``),
   sem detector, com ``flip`` = soma da saída crua + L2.
 
+O YuNet é carregado só no primeiro ``extract`` (lazy). ``embed_aligned`` e o
+``verify`` 1:1 não exigem o arquivo do detector.
+
 O ``onnxruntime`` é thread-safe; só o ``cv2.FaceDetectorYN`` guarda estado
-(``setInputSize``), e é ele que fica sob o lock.
+(``setInputSize``), e é ele que fica sob o lock. ``providers`` expõe os
+execution providers realmente carregados pela sessão (o pedido pode cair para
+CPU se o provider não existir).
 """
 
 from __future__ import annotations
@@ -36,6 +41,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODELS_DIR = PROJECT_ROOT / "Models"
 DEFAULT_AURAFACE_PATH = DEFAULT_MODELS_DIR / "glintr100.onnx"
 DEFAULT_YUNET_PATH = DEFAULT_MODELS_DIR / "face_detection_yunet_2023mar.onnx"
+
+CUDA_PROVIDER = "CUDAExecutionProvider"
+DML_PROVIDER = "DmlExecutionProvider"
+CPU_PROVIDER = "CPUExecutionProvider"
 
 # Template ArcFace de 5 pontos (olho E, olho D, nariz, boca E, boca D).
 ARCFACE_DST = np.array(
@@ -107,21 +116,22 @@ class AuraFaceExtractor:
         yunet_model_path: str | Path | None = None,
         det_size: tuple[int, int] = (640, 640),
         score_threshold: float = 0.9,
-        providers: list[str] | None = None,
+        providers: Sequence[str] | None = None,
+        ctx_id: int = -1,
         intra_op_threads: int | None = None,
     ) -> None:
         self._auraface_path = Path(auraface_model_path or DEFAULT_AURAFACE_PATH)
         if not self._auraface_path.is_file():
             raise FileNotFoundError(
                 f"Modelo AuraFace não encontrado em '{self._auraface_path}'. "
-                "Rode download_auraFace_weights.bat ou passe auraface_model_path."
+                "Rode download_auraFace_weights.bat/.sh ou passe auraface_model_path."
             )
+        # O YuNet é carregado só em extract(); verify/embed_aligned não precisa dele.
         self._yunet_path = Path(yunet_model_path or DEFAULT_YUNET_PATH)
-        if not self._yunet_path.is_file():
-            raise FileNotFoundError(
-                f"Modelo YuNet não encontrado em '{self._yunet_path}'. "
-                "Rode download_auraFace_weights.bat ou passe yunet_model_path."
-            )
+        self._det_size = tuple(det_size)
+        self._score_threshold = float(score_threshold)
+        self._detector: object | None = None
+        self._lock = threading.Lock()
 
         session_options = ort.SessionOptions()
         session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -130,32 +140,94 @@ class AuraFaceExtractor:
         if intra_op_threads is not None:
             session_options.intra_op_num_threads = intra_op_threads
 
-        self._providers = providers or self._available_providers()
+        requested = self.resolve_providers(ctx_id=ctx_id, providers=providers)
+        if CUDA_PROVIDER in requested and hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception as exc:  # pragma: no cover - depende do ambiente CUDA
+                logger.warning("Falha ao preload_dlls: %s", exc)
         self._session = ort.InferenceSession(
             str(self._auraface_path),
             sess_options=session_options,
-            providers=self._providers,
+            providers=list(requested),
         )
+        # O que a sessão realmente carregou pode diferir do pedido.
+        self.providers = tuple(self._session.get_providers())
         self._input_name = self._session.get_inputs()[0].name
         self._output_name = self._session.get_outputs()[0].name
+        logger.info("AuraFace pronto (%s)", ", ".join(self.providers))
 
-        self._detector = cv2.FaceDetectorYN.create(
-            str(self._yunet_path),
-            "",
-            tuple(det_size),
-            score_threshold=score_threshold,
-        )
-        self._det_size = tuple(det_size)
-        self._lock = threading.Lock()
-        logger.info("AuraFace pronto (%s)", ", ".join(self._session.get_providers()))
+    @classmethod
+    def resolve_providers(
+        cls,
+        *,
+        ctx_id: int = -1,
+        providers: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Providers ONNX Runtime a pedir.
+
+        - ``providers`` explícito vence (e precisa existir no runtime).
+        - ``ctx_id >= 0`` pede GPU CUDA (``--device cuda``/``--ctx-id 0``).
+        - ``ctx_id == -1`` é automático: CUDA, senão DirectML, senão CPU.
+        """
+        if providers:
+            requested = [str(provider) for provider in providers]
+        elif ctx_id >= 0:
+            requested = [CUDA_PROVIDER, CPU_PROVIDER]
+        else:
+            return cls._available_providers()
+
+        available = set(ort.get_available_providers())
+        missing = [provider for provider in requested if provider not in available]
+        if missing:
+            raise ValueError(
+                "Provider(s) ONNX Runtime indisponível(is): "
+                + ", ".join(missing)
+                + ". Disponíveis: "
+                + ", ".join(sorted(available))
+                + ". Para GPU, instale onnxruntime-gpu; para CPU, use "
+                "--device cpu/providers=['CPUExecutionProvider']."
+            )
+        return requested
 
     @staticmethod
     def _available_providers() -> list[str]:
         available = set(ort.get_available_providers())
-        for provider in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+        for provider in (CUDA_PROVIDER, DML_PROVIDER):
             if provider in available:
-                return [provider, "CPUExecutionProvider"]
-        return ["CPUExecutionProvider"]
+                return [provider, CPU_PROVIDER]
+        return [CPU_PROVIDER]
+
+    @property
+    def device_info(self) -> str:
+        """Dispositivo efetivo e providers carregados, para o relatório/verify."""
+        effective = list(getattr(self, "providers", ()))
+        if CUDA_PROVIDER in effective:
+            primary = "cuda"
+        elif DML_PROVIDER in effective:
+            primary = "dml"
+        else:
+            primary = "cpu"
+        if not effective:
+            return primary
+        return f"{primary} ({', '.join(effective)})"
+
+    def _ensure_detector(self) -> cv2.FaceDetectorYN:
+        """Cria o YuNet no primeiro extract (quem chama já segura o lock)."""
+        if self._detector is None:
+            if not self._yunet_path.is_file():
+                raise FileNotFoundError(
+                    f"Modelo YuNet não encontrado em '{self._yunet_path}'. "
+                    "Rode download_auraFace_weights.bat/.sh ou passe yunet_model_path. "
+                    "embed_aligned/verify não usa o detector."
+                )
+            self._detector = cv2.FaceDetectorYN.create(
+                str(self._yunet_path),
+                "",
+                self._det_size,
+                score_threshold=self._score_threshold,
+            )
+        return self._detector
 
     def extract(self, image: np.ndarray) -> list[FaceDetection]:
         validated = validate_image_array(image)
@@ -164,8 +236,9 @@ class AuraFaceExtractor:
 
         height, width = validated.shape[:2]
         with self._lock:
-            self._detector.setInputSize((width, height))
-            _, faces = self._detector.detect(validated)
+            detector = self._ensure_detector()
+            detector.setInputSize((width, height))
+            _, faces = detector.detect(validated)
 
         if faces is None:
             return []

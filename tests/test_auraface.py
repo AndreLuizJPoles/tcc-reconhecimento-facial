@@ -152,3 +152,130 @@ def test_missing_models_raise_clear_error(tmp_path) -> None:
             auraface_model_path=tmp_path / "nao-existe.onnx",
             yunet_model_path=tmp_path / "yunet.onnx",
         )
+
+
+def test_embed_aligned_does_not_require_yunet(monkeypatch, tmp_path) -> None:
+    aura = tmp_path / "glintr100.onnx"
+    aura.write_bytes(b"")
+    session = _FakeSession(
+        np.arange(512, dtype=np.float32).reshape(1, -1), ["CPUExecutionProvider"]
+    )
+    created: list[str] = []
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.InferenceSession",
+        lambda *args, **kwargs: session,
+    )
+    monkeypatch.setattr(
+        "src.embedders.auraface.cv2.FaceDetectorYN.create",
+        lambda *args, **kwargs: created.append("yunet"),
+    )
+
+    extractor = AuraFaceExtractor(
+        auraface_model_path=aura,
+        yunet_model_path=tmp_path / "nao-existe.onnx",
+    )
+    output = extractor.embed_aligned(
+        np.full((1, 112, 112, 3), 128, dtype=np.uint8)
+    )
+
+    assert output.shape == (1, 512)
+    assert created == [], "embed_aligned/verify não deve carregar o YuNet"
+
+
+def test_extract_loads_yunet_lazily_and_errors_when_missing(
+    monkeypatch, tmp_path
+) -> None:
+    aura = tmp_path / "glintr100.onnx"
+    aura.write_bytes(b"")
+    session = _FakeSession(
+        np.arange(512, dtype=np.float32).reshape(1, -1), ["CPUExecutionProvider"]
+    )
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.InferenceSession",
+        lambda *args, **kwargs: session,
+    )
+
+    extractor = AuraFaceExtractor(
+        auraface_model_path=aura,
+        yunet_model_path=tmp_path / "nao-existe.onnx",
+    )
+    with pytest.raises(FileNotFoundError, match="YuNet"):
+        extractor.extract(np.zeros((64, 64, 3), dtype=np.uint8))
+
+
+def test_resolve_providers_cpu_never_falls_back_to_cuda(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.get_available_providers",
+        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    cpu = AuraFaceExtractor.resolve_providers(
+        ctx_id=-1, providers=["CPUExecutionProvider"]
+    )
+    assert cpu == ["CPUExecutionProvider"]
+    auto = AuraFaceExtractor.resolve_providers(ctx_id=-1)
+    assert auto == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_resolve_providers_cuda_requires_gpu_runtime(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.get_available_providers",
+        lambda: ["CPUExecutionProvider"],
+    )
+    with pytest.raises(ValueError, match="onnxruntime-gpu"):
+        AuraFaceExtractor.resolve_providers(ctx_id=0)
+    with pytest.raises(ValueError, match="CUDAExecutionProvider"):
+        AuraFaceExtractor.resolve_providers(
+            ctx_id=-1,
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+
+
+def test_resolve_providers_cuda_with_gpu_runtime(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.get_available_providers",
+        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert AuraFaceExtractor.resolve_providers(ctx_id=0) == [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+
+
+def test_device_info_reports_effective_session_providers(
+    monkeypatch, tmp_path
+) -> None:
+    aura = tmp_path / "glintr100.onnx"
+    aura.write_bytes(b"")
+    captured: dict[str, list[str]] = {}
+
+    def session_factory(path, sess_options=None, providers=None, **kwargs):
+        del path, sess_options, kwargs
+        captured["providers"] = list(providers or [])
+        return _FakeSession(
+            np.arange(512, dtype=np.float32).reshape(1, -1),
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.InferenceSession", session_factory
+    )
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.get_available_providers",
+        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    extractor = AuraFaceExtractor(
+        auraface_model_path=aura,
+        yunet_model_path=tmp_path / "yunet.onnx",
+        ctx_id=0,
+    )
+
+    assert captured["providers"] == [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert extractor.providers == (
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    )
+    assert extractor.device_info.startswith("cuda (CUDAExecutionProvider")
