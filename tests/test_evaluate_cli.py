@@ -1,5 +1,7 @@
 """Evaluate e train-adapter com mocks (sem LFW real nem buffalo_l)."""
 
+import csv
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -251,4 +253,122 @@ def test_run_evaluate_preserves_sys_argv_flags(tmp_path, monkeypatch) -> None:
     assert payload["mode"] == "adapter"
     assert payload["adapter"] == "results/adapters/arcface_linear.pt"
     assert payload["threshold"] == 0.5
+
+
+def test_train_adapter_uses_build_extractor_device_and_frozen_model(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "lfw"
+    splits_path = _tiny_splits(root)
+    adapter_path = tmp_path / "adapter.pt"
+    vectors = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.9, 0.1, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.9, 0.1], dtype=np.float32),
+    ]
+
+    class _QueueExtractor:
+        name = "arcface"
+        device_info = "cpu (ctx_id=-1)"
+
+        def extract(self, image):
+            del image
+            return [_face(vectors.pop(0))]
+
+    captured: dict = {}
+
+    def fake_get_embedder(**kwargs):
+        captured.update(kwargs)
+        return _QueueExtractor()
+
+    monkeypatch.setattr("src.main.get_embedder", fake_get_embedder)
+    payload = run(
+        [
+            "train-adapter",
+            "--splits",
+            str(splits_path),
+            "--output",
+            str(adapter_path),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "2",
+            "--device",
+            "cpu",
+            "--ctx-id",
+            "0",
+            "--model",
+            "arcface",
+        ]
+    )
+
+    assert adapter_path.exists()
+    assert captured == {
+        "model_name": "arcface",
+        "adapter": "none",
+        "ctx_id": -1,
+        "providers": ["CPUExecutionProvider"],
+    }
+    assert payload["device"] == "cpu"
+
+
+def test_evaluate_records_effective_device_in_payload_json_and_csvs(
+    tmp_path, capsys
+) -> None:
+    root = tmp_path / "lfw"
+    splits_path = _tiny_splits(root)
+    metrics_csv = tmp_path / "metrics.csv"
+    summary_json = tmp_path / "summary.json"
+    detail_csv = tmp_path / "detail.csv"
+    vectors = {
+        "carol": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        "dave": np.array([0.7, 0.7, 0.0], dtype=np.float32),
+    }
+    queue = ["carol", "carol", "carol", "dave"]
+
+    def side_effect(image):
+        del image
+        return [_face(vectors[queue.pop(0)])]
+
+    app = MagicMock()
+    app.get.side_effect = side_effect
+    extractor = ArcFaceExtractor(app=app)
+    effective = "cuda (CUDAExecutionProvider, CPUExecutionProvider)"
+    extractor.device_info = effective
+
+    payload = run(
+        [
+            "evaluate",
+            "--splits",
+            str(splits_path),
+            "--adapter",
+            "none",
+            "--model",
+            "arcface",
+            "--device",
+            "cpu",
+            "--threshold",
+            "0.5",
+            "--metrics-csv",
+            str(metrics_csv),
+            "--output-json",
+            str(summary_json),
+            "--output-detail-csv",
+            str(detail_csv),
+        ],
+        extractor=extractor,
+    )
+
+    assert payload["device"] == effective
+    saved_summary = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert saved_summary["device"] == effective
+    with metrics_csv.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[-1]["device"] == effective
+    with detail_csv.open(newline="", encoding="utf-8") as handle:
+        detail_rows = list(csv.DictReader(handle))
+    assert detail_rows
+    assert all(row["device"] == effective for row in detail_rows)
+    assert f"device={effective}" in capsys.readouterr().out
 

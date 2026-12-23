@@ -25,15 +25,24 @@ def _draw_boxes(image: np.ndarray, detections: list[FaceDetection], selected_ind
         x1, y1, x2, y2 = detection.bbox.astype(int)
         color = (0, 255, 0) if index == selected_index else (0, 165, 255)
         thickness = 3 if index == selected_index else 2
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
+        # Recua o traço para a borda externa não passar das coordenadas da bbox.
+        inset = thickness // 2 + 1
+        cv2.rectangle(
+            canvas,
+            (x1 + inset, y1 + inset),
+            (x2 - inset, y2 - inset),
+            color,
+            thickness,
+        )
         label = f"{index} ({detection.det_score:.2f})"
+        # Rótulo em branco: não confunde com a cor da borda (verde/laranja).
         cv2.putText(
             canvas,
             label,
             (x1, max(0, y1 - 8)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
-            color,
+            (255, 255, 255),
             2,
             cv2.LINE_AA,
         )

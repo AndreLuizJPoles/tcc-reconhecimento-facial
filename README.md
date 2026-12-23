@@ -1,6 +1,11 @@
-# Reconhecimento facial com ArcFace
+# Reconhecimento facial com ArcFace e AuraFace
 
-Pipeline de **ArcFace** para o TCC: cadastro 1:N, dataset LFW, avaliação e um adaptador leve em cima do `buffalo_l` congelado. CosFace e AuraFace existem só como placeholder na factory; a implementação real nesta etapa é ArcFace.
+Pipeline de reconhecimento facial para o TCC: cadastro 1:N, dataset LFW, avaliação e um adaptador leve em cima do `buffalo_l` congelado. Dois modelos são implementados e escolhidos por `--model`:
+
+- **`arcface`** (padrão): InsightFace `buffalo_l` (SCRFD + ArcFace, 512-D).
+- **`auraface`**: AuraFace-v1 `glintr100.onnx` + detector YuNet do OpenCV, 512-D.
+
+CosFace continua como placeholder na factory. O adaptador linear existe só para ArcFace.
 
 Hardware de referência do grupo: Ryzen 5700G + RTX 4060 (o adaptador usa CUDA se estiver disponível, senão CPU).
 
@@ -28,9 +33,30 @@ Cadastro, identificação e avaliação usam sempre essa face alinhada, não a f
 |--------|--------|
 | `arcface` | Implementado (`buffalo_l`) |
 | `arcface` + `--adapter caminho.pt` | ArcFace + `LinearAdapter` |
-| `cosface` / `auraface` | Stub (`NotImplementedError`) |
+| `auraface` | Implementado (`glintr100.onnx` + YuNet) |
+| `cosface` | Stub (`NotImplementedError`) |
 
-`enroll` e `identify` aceitam `--model` e `--adapter` e continuam funcionando com galeria local.
+`enroll` e `identify` aceitam `--model` e `--adapter` e continuam funcionando com galeria local. Modelo desconhecido gera `ValueError` com a lista de suportados; `--adapter` com `auraface` gera erro explícito (adaptador só existe para ArcFace).
+
+### AuraFace: pesos e diferenças
+
+O código fica em `src/embedders/auraface.py` (`src/models_auraface.py` reexporta por compatibilidade). Os dois ONNX vão para `Models/` (gitignored):
+
+```bash
+download_auraFace_weights.bat   # Windows
+download_auraFace_weights.sh  # Linux/macOS
+```
+
+Os scripts baixam `glintr100.onnx` (Hugging Face `fal/AuraFace-v1`) e `face_detection_yunet_2023mar.onnx` (OpenCV Zoo) com `curl -fL`, removem arquivo incompleto e saem com erro se algum download falhar. Sem o `glintr100.onnx`, a factory lança `FileNotFoundError`; o YuNet só é exigido no primeiro `extract` (o `verify` 1:1 usa apenas `embed_aligned`).
+
+Fluxo: YuNet acha a face → 5 landmarks são **reordenados** (o menor x vira o primeiro olho e o primeiro canto da boca) e alinhados ao template ArcFace → recorte 112×112 → ONNX espera RGB em `(x - 127.5) / 127.5`, NCHW → embedding L2. A bbox do YuNet (`[x, y, w, h]`) é convertida no extrator para `[x1, y1, x2, y2]`, que é o contrato de `FaceDetection.bbox` usado pelo desenho e pela galeria. Observação: o `glintr100.onnx` declara saída com batch 1; `embed_aligned` em lote funciona, mas o ONNX Runtime emite um aviso de shape inference.
+
+### Licenças e o que não misturar
+
+- **AuraFace-v1** (`glintr100.onnx`): Apache-2.0 (fal.ai); **YuNet**: MIT (OpenCV Zoo).
+- **InsightFace / `buffalo_l`**: pacote voltado a pesquisa, com termos de uso não comercial — confira a licença antes de qualquer uso além do acadêmico. Nesta máquina o modelo (~344 MB) já foi baixado com autorização para `~/.insightface/models/buffalo_l` e validado em CPU (`cpu (CPUExecutionProvider)`) e GPU (`cuda (CUDAExecutionProvider, CPUExecutionProvider)`), com embeddings `(2, 512)` normalizados; datasets e demais pesos seguem sem download sem pedido explícito.
+- ArcFace e AuraFace produzem embeddings 512-D normalizados em L2, mas em **espaços diferentes** (treino e detector distintos). Não compare vetor de um modelo com galeria do outro, nem some detectores.
+- Scores de similaridade não são comparáveis entre modelos: o threshold precisa ser calibrado por modelo. O padrão do código (`DEFAULT_THRESHOLD`, `src/evaluation.py:13`) é `0.5`; o valor `0.45` usado na documentação do AuraFace e nos scripts de fairness 1:N é provisório e não calibrado, e não deve ser aplicado ao ArcFace sem calibração própria.
 
 ## Adaptador leve
 
@@ -89,7 +115,12 @@ Com modelo/adaptador:
 ```bash
 python -m src.main enroll --model arcface --adapter none --gallery data/gallery
 python -m src.main identify --model arcface --adapter results/adapters/arcface_linear.pt --image consulta.jpg --index results/gallery.npz
+# AuraFace (YuNet + glintr100)
+python -m src.main enroll --model auraface --gallery data/gallery --output results/gallery_auraface.npz
+python -m src.main identify --model auraface --image consulta.jpg --index results/gallery_auraface.npz
 ```
+
+Use índices separados por modelo (`gallery.npz` x `gallery_auraface.npz`): os embeddings de ArcFace e AuraFace não podem ser comparados entre si. Threshold padrão do `identify` é `0.5`; para AuraFace o valor provisório sugerido é `0.45`, sempre a recalibrar na validação.
 
 Equivalente: `python main.py ...`.
 
@@ -141,14 +172,17 @@ python -m src.main prepare-verification --benchmarks lfw
 
 Os arquivos vão para `data/verification/` (gitignored). Se o espelho falhar, baixe o pacote oficial e use `--archive`, ou copie os `.bin` na mão e rode com `--source local`.
 
-### Rodar o ArcFace
+### Rodar ArcFace e AuraFace
 
 ```bash
 python -m src.main verify --model arcface --benchmarks lfw cfp_fp agedb_30 calfw cplfw --device cpu
 python -m src.main verify --model arcface --benchmarks lfw --device cpu --flip --roc
+python -m src.main verify --model auraface --benchmarks lfw --device cpu --flip --roc
 ```
 
-`--device cuda` usa a GPU do ONNX (`ctx_id=0`; precisa de `onnxruntime-gpu`). `--flip` é o protocolo com que o InsightFace publica a tabela do `buffalo_l`: LFW 99,83%, CFP-FP 99,33%, AgeDB-30 98,23% ([model zoo](https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md)). CALFW e CPLFW não estão nessa tabela.
+Os dois extratores implementam `embed_aligned`, então o mesmo `verify` roda com `--model arcface` ou `--model auraface` e grava em pastas separadas (`results/verification/arcface/` e `results/verification/auraface/`).
+
+`--device cpu` fixa `CPUExecutionProvider` no AuraFace (nunca cai para CUDA); `--device cuda` pede `CUDAExecutionProvider` + CPU e falha com mensagem clara se o `onnxruntime-gpu` não estiver instalado. No ArcFace, o mesmo `--device` vira `ctx_id=-1/0`. O JSON/CSV de `verify` grava o **provider efetivo** carregado pela sessão (campo `device`, ex.: `cuda (CUDAExecutionProvider, CPUExecutionProvider)`), não apenas o pedido. `--flip` é o protocolo com que o InsightFace publica a tabela do `buffalo_l`: LFW 99,83%, CFP-FP 99,33%, AgeDB-30 98,23% ([model zoo](https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md)). CALFW e CPLFW não estão nessa tabela.
 
 Saídas em `results/verification/<modelo>/`. O nome do modelo separa as rodadas, então `results/verification/arcface/cfp_fp.json` não é sobrescrito por outro extrator. Uma nova rodada do mesmo modelo e da mesma base regrava o JSON e o CSV daquela base. Com `--roc`, a curva também é regravada (`<base>_roc.json` e `<base>_roc.png`).
 
@@ -158,7 +192,7 @@ Entram no Git: esses JSON, CSV e PNG. Continuam de fora: os `.bin` em `data/veri
 
 Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
 
-### Para plugar AuraFace ou AdaFace
+### Para plugar AdaFace (ou outro modelo)
 
 O `verify` não chama `extract`. O modelo novo precisa implementar `embed_aligned(images, *, flip=False, batch_size=32)`:
 
@@ -168,6 +202,31 @@ O `verify` não chama `extract`. O modelo novo precisa implementar `embed_aligne
 
 O nome do extrator entra na factory (`get_embedder`) e o comando continua `--model <nome> --benchmarks ...`.
 
+## Execução em GPU (opcional)
+
+Use um ambiente separado para GPU. Não instale `onnxruntime` e `onnxruntime-gpu` no mesmo ambiente: os dois pacotes conflitam. O projeto fornece `requirements-gpu.txt` com `onnxruntime-gpu[cuda,cudnn]==1.32.0` ([PyPI](https://pypi.org/project/onnxruntime-gpu/1.32.0/)):
+
+```powershell
+python -m venv .venv-gpu
+$env:PIP_NO_DEPS='1'
+.\.venv-gpu\Scripts\python -m pip install --no-cache-dir -r requirements-gpu.txt
+```
+
+`PIP_NO_DEPS=1` é obrigatório: `requirements-gpu.txt` é uma lista congelada e, sem isso, o `insightface` puxa o `onnxruntime` CPU e sobrescreve o módulo GPU.
+
+Requisitos oficiais do ONNX Runtime GPU: `onnxruntime-gpu` 1.32.0 é build **CUDA 13.0 / cuDNN 9** e exige driver CUDA **13.0 ou newer**; desde a versão 1.27 o pacote padrão do PyPI já vem com CUDA 13.0 ([requisitos do provider CUDA](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)). O driver desta máquina reporta CUDA 13.4, portanto atende. O extras `[cuda,cudnn]` instala as DLLs NVIDIA via pip, sem toolkit separado ([guia de instalação](https://onnxruntime.ai/docs/install/)). Para CUDA 12.x é preciso um build/pacote separado, com CUDA 12.8 ou superior.
+
+Para verificação 1:1, `--device` aceita `cpu` ou `cuda` e funciona para os dois modelos:
+
+```bash
+python -m src.main verify --model arcface --device cuda --benchmarks lfw --data-dir data/verification
+python -m src.main verify --model auraface --device cuda --benchmarks lfw --data-dir data/verification
+```
+
+Na avaliação 1:N (`evaluate`), `--device` aceita `cpu`, `cuda` ou `auto` (padrão: usa GPU se disponível) para os dois modelos; `--ctx-id` permanece como opção legada do InsightFace. O relatório registra o **provider efetivo** (por exemplo, `CUDAExecutionProvider`), e não apenas o valor pedido: confira esse campo para saber se a GPU foi realmente usada.
+
+`torch` no `requirements-gpu.txt` é opcional e serve somente ao fine-tuning do adaptador (`src/finetuning.py`); inferência com ArcFace/AuraFace não precisa de torch. Para treinar o adaptador em GPU, use o índice PyTorch com CUDA 13 conforme comentário no próprio `requirements-gpu.txt`.
+
 ## Como testar
 
 ```bash
@@ -175,16 +234,21 @@ pip install -r requirements.txt
 pytest
 ```
 
-Cobertura: factory/protocolo, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify. Os testes não baixam LFW nem `buffalo_l`.
+Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify. Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
+
+`tests/fairness_audit/` traz os scripts de auditoria de fairness (ISO/IEC 19795-6 e 19795-10); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
 
 ## Limitações
 
-- Só ArcFace implementa `extract` e `embed_aligned`; CosFace/AuraFace/AdaFace ficam para o grupo (o contrato está em `FaceEmbedder`)
+- `arcface` e `auraface` implementam `extract` e `embed_aligned`; CosFace/AdaFace ficam para o grupo (o contrato está em `FaceEmbedder`)
+- O adaptador linear só se aplica ao ArcFace; `--adapter` com `auraface` é rejeitado
+- Os pesos do AuraFace (`Models/*.onnx`) precisam do `.bat` ou download manual
+- O `glintr100.onnx` emite aviso do ONNX Runtime ao rodar `embed_aligned` com lote > 1 (a saída declarada é batch 1)
 - Adaptador leve, não treino full iresnet50
 - LFW em pastas e os `.bin` de verificação precisam de download local (não versionados)
 - Os números do model zoo do `buffalo_l` usam `--flip`; sem a flag a acurácia costuma ficar um pouco abaixo
 - Threshold do `identify` manual continua podendo ser passado na mão; no `evaluate` ele vem da val
-- Qualidade depende da detecção/alinhamento do `buffalo_l`
+- Qualidade depende da detecção/alinhamento de cada modelo (`buffalo_l` ou YuNet); elencar os dois no TCC separa o efeito do extrator
 - Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo
 
 ## Referências

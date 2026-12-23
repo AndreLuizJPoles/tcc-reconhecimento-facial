@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv/
+.venv-gpu/
 venv/
 env/
 
@@ -11,6 +12,7 @@ env/
 .insightface/
 ~/.insightface/
 models/
+Models/
 *.onnx
 
 # Resultados gerados (não versionar embeddings nem imagens pessoais)

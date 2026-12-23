@@ -1,0 +1,67 @@
+# Ambiente GPU travado para testar ArcFace e AuraFace.
+# Crie com: python -m venv .venv-gpu
+# Instale com (PowerShell):
+#   $env:PIP_NO_DEPS='1'; .\.venv-gpu\Scripts\python -m pip install --no-cache-dir -r requirements-gpu.txt
+# PIP_NO_DEPS e necessario: sem ele o insightface instala onnxruntime CPU e sobrescreve o GPU.
+# Nao instale junto com requirements.txt. Lista congelada: se trocar versao, gere de novo com pip freeze.
+
+certifi==2026.11.20
+charset-normalizer==3.5.3
+cloudpickle==3.1.3
+colorama==0.4.6
+contourpy==1.4.0
+cycler==0.12.1
+filelock==4.7.0
+flatbuffers==26.12.11
+fonttools==4.69.1
+fsspec==2026.9.0
+idna==3.22
+ImageIO==2.38.2
+iniconfig==2.3.1
+insightface==2.2
+Jinja2==3.1.6
+joblib==1.6.0
+kiwisolver==1.5.1
+lazy-loader==0.6
+MarkupSafe==3.0.4
+matplotlib==3.11.2
+ml_dtypes==0.7.0
+mpmath==1.3.0
+narwhals==2.31.0
+networkx==3.7
+numpy==2.5.5
+nvidia-cublas==13.11.0.59
+nvidia-cuda-nvrtc==13.5.79
+nvidia-cuda-runtime==13.5.76
+nvidia-cudnn-cu13==9.29.0.40
+nvidia-cufft==12.5.0.65
+nvidia-curand==10.4.5.76
+nvidia-nvjitlink==13.5.79
+onnx==1.24.0
+onnxruntime-gpu==1.32.0
+opencv-python==5.1.0.95
+opencv-python-headless==5.1.0.95
+packaging==26.4
+pillow==13.0.0
+pluggy==1.7.0
+protobuf==7.37.1
+Pygments==2.21.0
+pyparsing==3.3.4
+pytest==9.2.0
+python-dateutil==4.0.0
+requests==2.34.2
+scikit-image==0.26.0
+scikit-learn==1.10.0
+scipy==1.18.1
+setuptools==84.2.1
+sympy==1.14.0
+threadpoolctl==3.8.0
+tifffile==2026.12.12
+torch==2.16.0
+tqdm==4.70.2
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.1
+
+# Opcional: torch GPU para finetuning (substitui a linha torch acima):
+# .venv-gpu\Scripts\python -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu130
