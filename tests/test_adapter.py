@@ -96,3 +96,41 @@ def test_get_embedder_with_adapter_checkpoint(tmp_path) -> None:
     app.get.return_value = []
     embedder = get_embedder(model_name="arcface", adapter=path, app=app)
     assert embedder.name == "arcface-adapted"
+    assert embedder.device == "cpu"
+    assert embedder.device_info == "cpu (ctx_id=-1) + adapter cpu"
+
+
+def test_adapted_device_info_reports_effective_backbone_and_adapter() -> None:
+    from unittest.mock import MagicMock
+
+    base = ArcFaceExtractor(recognition=MagicMock(), ctx_id=0)
+    adapted = AdaptedArcFaceExtractor(
+        base=base,
+        adapter=LinearAdapter(dim=8),
+        device="cpu",
+    )
+    assert adapted.device == "cpu"
+    assert adapted.device_info == "cuda (ctx_id=0) + adapter cpu"
+
+
+def test_get_embedder_forwards_resolved_device_and_falls_back_to_torch(
+    tmp_path, monkeypatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(
+        "src.models.available_providers",
+        lambda: ("CUDAExecutionProvider", "CPUExecutionProvider"),
+    )
+    path = save_adapter(LinearAdapter(dim=8), tmp_path / "a.pt")
+    app = MagicMock()
+    app.get.return_value = []
+    embedder = get_embedder(
+        model_name="arcface",
+        adapter=path,
+        app=app,
+        ctx_id=0,
+    )
+    assert embedder.adapter.dim == 8
+    # torch efetivo é CPU neste ambiente; o backbone pedido/documentado é CUDA.
+    assert embedder.device_info == "cuda (ctx_id=0) + adapter cpu"

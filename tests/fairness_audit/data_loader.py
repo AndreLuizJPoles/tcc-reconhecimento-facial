@@ -34,6 +34,11 @@ class DemographicDataset:
         Amostragem genuína/impostora usa RNG com semente configurável (não segue
         a ordem do CSV). Retorna DataFrame com colunas:
         path1, path2, label (1/0), group1, group2.
+
+        Regra de atribuição de grupo (RC9): pares genuínos têm group1 == group2.
+        Pares impostores podem cruzar grupos e são atribuídos a AMBOS os grupos
+        (group1 e group2); as auditorias por grupo usam as duas colunas, sem
+        duplicar o par nas métricas globais.
         """
         pairs = []
         grouped = self.df.groupby("identity")

@@ -14,18 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.models import get_embedder, resolve_device
 from src.evaluation import FaceComparator
 from src.preprocessing import load_image
+from tests.fairness_audit.common import effective_device, extract_embeddings, multi_face_parser
 from tests.fairness_audit.metrics import compute_eer, compute_roc, compute_far_frr
 from tests.fairness_audit.data_loader import DemographicDataset
-
-
-def extract_embeddings(extractor, image_paths):
-    embeddings = {}
-    for path in image_paths:
-        img = load_image(path)
-        detections = extractor.extract(img)
-        if detections:
-            embeddings[path] = detections[0].embedding
-    return embeddings
 
 
 def main():
@@ -41,6 +32,9 @@ def main():
         help="cpu/cuda/auto para ambos os modelos.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Semente da amostragem de pares")
+    # Comentário humano do Thiago em audit_global.py:27: manter a detecção de
+    # maior confidence (det_score); desempate por área da bbox XYXY.
+    multi_face_parser(parser, default="confidence")
     args = parser.parse_args()
 
     dataset = DemographicDataset(args.csv, args.base_dir)
@@ -49,7 +43,9 @@ def main():
     all_paths = pd.concat([pairs_df["path1"], pairs_df["path2"]]).unique().tolist()
     ctx_id, providers = resolve_device(args.device)
     extractor = get_embedder(args.model, ctx_id=ctx_id, providers=providers)
-    embeddings = extract_embeddings(extractor, all_paths)
+    device_info = effective_device(extractor, args)
+    embeddings, extract_stats = extract_embeddings(extractor, all_paths, args.multi_face_policy, load_image)
+    print(f"Extração: {extract_stats} (policy multi-face={args.multi_face_policy})")
 
     valid = [row for _, row in pairs_df.iterrows() if row["path1"] in embeddings and row["path2"] in embeddings]
     pairs_df = pd.DataFrame(valid)
@@ -85,8 +81,24 @@ def main():
     plt.close()
 
     pd.DataFrame(
-        [{"eer": eer, "eer_threshold": eer_thr, "far_at_eer": far, "frr_at_eer": frr, "auc": auc_val, "model": args.model}]
+        [{
+            "eer": eer,
+            "eer_threshold": eer_thr,
+            "far_at_eer": far,
+            "frr_at_eer": frr,
+            "auc": auc_val,
+            "model": args.model,
+            "device": device_info,
+            "multi_face_policy": args.multi_face_policy,
+            "extract_no_face": extract_stats["no_face"],
+            "extract_multi_face": extract_stats["multi_face"],
+            "extract_skipped_multi_face": extract_stats["skipped_multi_face"],
+            "extract_used": extract_stats["used"],
+        }]
     ).to_csv(out.parent / f"{out.name}_metrics.csv", index=False)
+    with open(out.parent / f"{out.name}_run_info.txt", "w", encoding="utf-8") as f:
+        f.write(f"model: {args.model}\ndevice: {device_info}\n")
+        f.write(f"multi_face_policy: {args.multi_face_policy}\nextract_stats: {extract_stats}\n")
     print(f"Relatório salvo em {out.parent / (out.name + '_*')}")
 
 

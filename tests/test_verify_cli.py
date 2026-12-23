@@ -305,3 +305,58 @@ def test_adapted_embed_aligned_is_l2(tmp_path) -> None:
     output = adapted.embed_aligned(np.zeros((2, 112, 112, 3), dtype=np.uint8))
     assert output.shape == (2, 8)
     assert np.allclose(np.linalg.norm(output, axis=1), 1.0, atol=1e-5)
+    assert adapted.device_info == "cpu (ctx_id=-1) + adapter cpu"
+
+
+def test_verify_adapted_records_effective_device_in_json_and_print(
+    tmp_path, capsys
+) -> None:
+    class _ColorFeatures:
+        def get_feat(self, imgs):
+            rows = []
+            for image in imgs:
+                means = image.reshape(-1, 3).mean(axis=0) / 255.0
+                rows.append([*means, 1.0])
+            return np.asarray(rows, dtype=np.float32)
+
+    data_dir = tmp_path / "verification"
+    data_dir.mkdir()
+    _write_lfw_bin(data_dir / "lfw.bin")
+    output_dir = tmp_path / "results"
+    base = ArcFaceExtractor(recognition=_ColorFeatures())
+    adapted = AdaptedArcFaceExtractor(
+        base=base,
+        adapter=LinearAdapter(dim=4),
+        device="cpu",
+    )
+    expected = "cpu (ctx_id=-1) + adapter cpu"
+    assert adapted.device_info == expected
+
+    payload = run(
+        [
+            "verify",
+            "--benchmarks",
+            "lfw",
+            "--data-dir",
+            str(data_dir),
+            "--output-dir",
+            str(output_dir),
+            "--n-folds",
+            "5",
+            "--batch-size",
+            "4",
+            "--device",
+            "cpu",
+            "--adapter",
+            "results/adapters/arcface_linear.pt",
+        ],
+        extractor=adapted,
+    )
+
+    assert payload["device"] == expected
+    assert payload["benchmarks"][0]["device"] == expected
+    saved = json.loads(
+        (output_dir / "arcface-adapted" / "lfw.json").read_text(encoding="utf-8")
+    )
+    assert saved["device"] == expected
+    assert f"device={expected}" in capsys.readouterr().out

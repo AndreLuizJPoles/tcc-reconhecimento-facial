@@ -77,10 +77,12 @@ class EvaluationReport:
     n_queries: int
     n_gallery: int
     rows: list[QueryEvalRow] = field(default_factory=list)
+    device: str = ""
 
     def to_summary_dict(self) -> dict:
         return {
             "mode": self.mode,
+            "device": self.device,
             "threshold": self.threshold,
             "threshold_source": self.threshold_source,
             "confusion": asdict(self.confusion),
@@ -212,6 +214,7 @@ def evaluate_identification(
     threshold: float,
     mode: str = "baseline",
     threshold_source: str = "val",
+    device: str = "",
 ) -> EvaluationReport:
     """Avalia 1:N com threshold fixo (calibrado na val, aplicado no test)."""
     ranker = FaceComparator(threshold=-1.0)
@@ -314,6 +317,7 @@ def evaluate_identification(
         n_queries=n_queries,
         n_gallery=len(gallery.records),
         rows=rows,
+        device=device,
     )
 
 
@@ -361,11 +365,14 @@ def save_metrics_csv(report: EvaluationReport, path: str | Path) -> Path:
                 "correct",
                 "latency_extract_ms",
                 "latency_identify_ms",
+                "device",
             ],
         )
         writer.writeheader()
         for row in report.rows:
-            writer.writerow(asdict(row))
+            record = asdict(row)
+            record["device"] = report.device
+            writer.writerow(record)
     return output
 
 
@@ -649,6 +656,7 @@ def append_metrics_table_row(
         "mean_identify_ms",
         "n_queries",
         "n_gallery",
+        "device",
     ]
     row = {
         "mode": report.mode,
@@ -669,6 +677,7 @@ def append_metrics_table_row(
         "mean_identify_ms": report.mean_identify_ms,
         "n_queries": report.n_queries,
         "n_gallery": report.n_gallery,
+        "device": report.device,
     }
     write_header = (not path.exists()) or path.stat().st_size == 0
     with path.open("a", newline="", encoding="utf-8") as handle:

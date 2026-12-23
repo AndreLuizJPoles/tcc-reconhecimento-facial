@@ -32,11 +32,40 @@ class AdaptedArcFaceExtractor:
             raise ValueError("AdaptedArcFaceExtractor exige um LinearAdapter carregado.")
         self._base = base if base is not None else ArcFaceExtractor(**base_kwargs)
         self._adapter = adapter
-        self._device = device
+        self._device = self._resolve_device(device)
+        if hasattr(self._adapter, "to"):
+            self._adapter.to(self._device)
+
+    @staticmethod
+    def _resolve_device(device: str | None) -> str:
+        """Dispositivo torch efetivo, com fallback para CPU sem CUDA no torch."""
+        raw = (device or "").strip().lower()
+        if raw == "cpu":
+            return "cpu"
+        try:
+            import torch
+        except ImportError:
+            return "cpu"
+        if raw in ("", "auto"):
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        if raw.startswith("cuda") and not torch.cuda.is_available():
+            return "cpu"
+        return raw
 
     @property
     def adapter(self) -> LinearAdapter:
         return self._adapter
+
+    @property
+    def device(self) -> str:
+        """Dispositivo torch efetivo do adaptador (cpu ou cuda[:n])."""
+        return self._device
+
+    @property
+    def device_info(self) -> str:
+        """Backbone ONNX + dispositivo efetivo do adaptador torch."""
+        backbone = getattr(self._base, "device_info", None) or "cpu"
+        return f"{backbone} + adapter {self._device}"
 
     def extract(self, image: np.ndarray) -> list[FaceDetection]:
         detections = self._base.extract(image)

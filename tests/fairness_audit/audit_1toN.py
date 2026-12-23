@@ -15,13 +15,15 @@ from src.models import get_embedder, resolve_device
 from src.evaluation import FaceComparator
 from src.gallery import FaceGallery, GalleryRecord
 from src.preprocessing import load_image
+from tests.fairness_audit.common import effective_device, multi_face_parser, select_detection
 
 
 def build_gallery_from_csv(csv_path, base_dir, extractor, multi_face_policy: str):
     """Monta galeria a partir de CSV.
 
-    Política para multi-face (RC11, explícita): 'largest' (padrão) usa a maior
-    detecção (bbox), 'skip' ignora a imagem, 'error' aborta. Sempre registrado.
+    Política para multi-face (explícita, registrada): 'largest' (padrão) usa a
+    maior área da bbox XYXY com desempate por det_score; 'confidence' usa maior
+    det_score; 'skip' ignora a imagem; 'error' aborta.
     """
     df = pd.read_csv(csv_path)
     required = {"image_path", "identity", "demographic_group"}
@@ -46,9 +48,7 @@ def build_gallery_from_csv(csv_path, base_dir, extractor, multi_face_policy: str
                 raise ValueError(f"Multi-face detectado em {path} (policy=error)")
             if multi_face_policy == "skip":
                 continue
-            # largest: escolhe a maior bbox (área)
-            dets = [max(dets, key=lambda d: float((d.bbox[2]) * (d.bbox[3])))]
-        d = dets[0]
+        d = select_detection(dets, multi_face_policy)
         records.append(
             GalleryRecord(
                 identity=row["identity"],
@@ -76,16 +76,12 @@ def main():
         default="auto",
         help="cpu/cuda/auto para ambos os modelos.",
     )
-    parser.add_argument(
-        "--multi-face-policy",
-        choices=["largest", "skip", "error"],
-        default="largest",
-        help="Política explícita para multi-face: largest|skip|error (registrada).",
-    )
+    multi_face_parser(parser, default="largest")
     args = parser.parse_args()
 
     ctx_id, providers = resolve_device(args.device)
     extractor = get_embedder(args.model, ctx_id=ctx_id, providers=providers)
+    device_info = effective_device(extractor, args)
     gallery, gallery_stats = build_gallery_from_csv(
         args.gallery_csv, args.base_dir, extractor, args.multi_face_policy
     )
@@ -117,8 +113,8 @@ def main():
             if args.multi_face_policy == "skip":
                 query_stats["skipped_multi_face"] += 1
                 continue
-            dets = [max(dets, key=lambda d: float((d.bbox[2]) * (d.bbox[3])))]
-        query_emb = dets[0].embedding
+        det = select_detection(dets, args.multi_face_policy)
+        query_emb = det.embedding
         query_stats["used"] += 1
         ident = comparator.identify(query_emb, gallery.records, top_k=1)
         predicted = ident.identity if ident.matched else None
@@ -162,6 +158,7 @@ def main():
                 "true_reject_rate_open_set": float(open_set["correct_reject_open_set"].mean()) if len(open_set) else float("nan"),
                 "false_accept_rate": float(subset["false_accept"].mean()),
                 "multi_face_policy": args.multi_face_policy,
+                "device": device_info,
             }
         )
 
@@ -174,6 +171,7 @@ def main():
     # registra política/contagens para auditoria
     with open(out.parent / f"{out.name}_run_info.txt", "w", encoding="utf-8") as f:
         f.write(f"model: {args.model}\nthreshold: {args.threshold}\n")
+        f.write(f"device: {device_info}\n")
         f.write(f"multi_face_policy: {args.multi_face_policy}\n")
         f.write(f"gallery_stats: {gallery_stats}\nquery_stats: {query_stats}\n")
         f.write("metric_note: rank1_accuracy_closed_set usa só probes in-gallery; ")

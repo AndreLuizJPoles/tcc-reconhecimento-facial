@@ -44,7 +44,7 @@ O código fica em `src/embedders/auraface.py` (`src/models_auraface.py` reexport
 
 ```bash
 download_auraFace_weights.bat   # Windows
-./download_auraFace_weights.sh  # Linux/macOS
+download_auraFace_weights.sh  # Linux/macOS
 ```
 
 Os scripts baixam `glintr100.onnx` (Hugging Face `fal/AuraFace-v1`) e `face_detection_yunet_2023mar.onnx` (OpenCV Zoo) com `curl -fL`, removem arquivo incompleto e saem com erro se algum download falhar. Sem o `glintr100.onnx`, a factory lança `FileNotFoundError`; o YuNet só é exigido no primeiro `extract` (o `verify` 1:1 usa apenas `embed_aligned`).
@@ -56,7 +56,7 @@ Fluxo: YuNet acha a face → 5 landmarks são **reordenados** (o menor x vira o 
 - **AuraFace-v1** (`glintr100.onnx`): Apache-2.0 (fal.ai); **YuNet**: MIT (OpenCV Zoo).
 - **InsightFace / `buffalo_l`**: pacote voltado a pesquisa, com termos de uso não comercial — confira a licença antes de qualquer uso além do acadêmico. Nesta máquina o modelo (~344 MB) já foi baixado com autorização para `~/.insightface/models/buffalo_l` e validado em CPU (`cpu (CPUExecutionProvider)`) e GPU (`cuda (CUDAExecutionProvider, CPUExecutionProvider)`), com embeddings `(2, 512)` normalizados; datasets e demais pesos seguem sem download sem pedido explícito.
 - ArcFace e AuraFace produzem embeddings 512-D normalizados em L2, mas em **espaços diferentes** (treino e detector distintos). Não compare vetor de um modelo com galeria do outro, nem some detectores.
-- Scores de similaridade não são comparáveis entre modelos: o threshold precisa ser calibrado por modelo. O valor `0.45` citado para AuraFace é provisório e não calibrado; o padrão do código segue `0.5`.
+- Scores de similaridade não são comparáveis entre modelos: o threshold precisa ser calibrado por modelo. O padrão do código (`DEFAULT_THRESHOLD`, `src/evaluation.py:13`) é `0.5`; o valor `0.45` usado na documentação do AuraFace e nos scripts de fairness 1:N é provisório e não calibrado, e não deve ser aplicado ao ArcFace sem calibração própria.
 
 ## Adaptador leve
 

@@ -9,7 +9,7 @@
    ...
    ```
 2. **Instale as dependências** (a partir da raiz do repo): `pip install -r tests/fairness_audit/requirements_fairness.txt`.
-3. **Execute cada teste** (da raiz do repo, `E:/PROJETOS/tcc-reconhecimento-facial`):
+3. **Execute cada teste** (da raiz do repo, onde o projeto foi clonado):
    ```bash
    python tests/fairness_audit/audit_global.py --csv dados.csv --base-dir ./fotos --model auraface --seed 42
    python tests/fairness_audit/audit_demographic.py --csv dados.csv --base-dir ./fotos --model auraface --seed 42
@@ -19,9 +19,13 @@
    ```
    - `--model`: `auraface` (padrão) ou `arcface` (permite comparar os dois).
    - `--seed`: semente da amostragem de pares (genuínos/impostores); a amostra é aleatória e reprodutível, não segue a ordem do CSV.
-   - `--multi-face-policy` (1:N): `largest` (padrão, usa a maior bbox), `skip` (ignora a imagem) ou `error` (aborta). A política e as contagens ficam registradas em `*_run_info.txt`.
+   - `--multi-face-policy` (todos os 4 scripts): `largest` (maior área da bbox XYXY, `(x2-x1)*(y2-y1)`, com desempate por `det_score`), `confidence` (maior `det_score`, desempate por área), `skip` (ignora a imagem) ou `error` (aborta). Padrão: `confidence` nos testes 1/2/3 (mantém a detecção de maior confidence, conforme comentário humano em `audit_global.py`) e `largest` no 1:N. A política e as contagens (`no_face`, `multi_face`, `skipped_multi_face`, `used`) ficam registradas nos arquivos `*_run_info.txt` e/ou `*_metrics.csv`.
 
-Os resultados (CSV, PNG, TXT) são salvos sob `results/fairness_audit/` por padrão (prefixo controlado por `--output`; o diretório é criado automaticamente). O teste 2 calcula disparidades entre os grupos presentes no CSV, no espírito da ISO/IEC 19795-10; o teste 3 calcula, para cada grupo, o threshold necessário para atingir um FAR alvo (`--target-far`), o que permite verificar se um threshold único é adequado aos grupos avaliados. O script não faz afirmações sobre a população brasileira: isso dependeria de um CSV com grupos demográficos brasileiros representativos e de análise estatística adicional. No 1:N, métricas de acerto/rejeição separam probes **in-gallery** (closed-set, rank-1) de probes **not-in-gallery** (open-set: rejeição correta não é erro).
+Os resultados (CSV, PNG, TXT) são salvos sob `results/fairness_audit/` por padrão (prefixo controlado por `--output`; o diretório é criado automaticamente e é gitignored). Todos os relatórios registram o **device/provider efetivo** (campo `device`, ex.: `cpu (CPUExecutionProvider)` ou `cuda (CUDAExecutionProvider, CPUExecutionProvider)`), não apenas o valor pedido em `--device`. O teste 2 calcula disparidades entre os grupos presentes no CSV, no espírito da ISO/IEC 19795-10; o teste 3 calcula, para cada grupo, o threshold necessário para atingir um FAR alvo (`--target-far`), o que permite verificar se um threshold único é adequado aos grupos avaliados. O script não faz afirmações sobre a população brasileira: isso dependeria de um CSV com grupos demográficos brasileiros representativos e de análise estatística adicional. No 1:N, métricas de acerto/rejeição separam probes **in-gallery** (closed-set, rank-1) de probes **not-in-gallery** (open-set: rejeição correta não é erro).
+
+**Regra de pares impostores (RC9):** pares genuínos têm `group1 == group2`. Pares impostores podem cruzar grupos demográficos e são atribuídos a **ambos** os grupos (`group1` e `group2`): os testes 2 e 3 usam as duas colunas para reunir os impostores de cada grupo, incluindo comparações inter-grupo. Cada par é contado uma única vez nas métricas globais (teste 1).
+
+**RC13 resolvido:** `download_auraFace_weights.sh` passou a ter bit executável no índice do Git (`100755`, via `git update-index --chmod=+x`, com autorização do usuário). No Linux/macOS, execute `./download_auraFace_weights.sh` ou `bash download_auraFace_weights.sh`.
 
 # Auditoria de fairness (Viés Demográfico) — ISO/IEC 19795
 

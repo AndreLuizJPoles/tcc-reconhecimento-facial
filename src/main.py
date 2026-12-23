@@ -551,12 +551,10 @@ def run_train_adapter(
         raise ValueError("Comando esperado: train-adapter")
 
     # Treino sempre sobre embeddings congelados do buffalo_l (sem adaptador).
+    # build_extractor resolve --device para a extração (e args.device vale no torch).
     if extractor is None:
-        extractor = get_embedder(
-            model_name=args.model,
-            adapter="none",
-            ctx_id=args.ctx_id,
-        )
+        args.adapter = "none"
+        extractor = build_extractor(args)
 
     splits = load_splits(args.splits)
     train_images = splits["train_adapter"]["images"]
@@ -606,12 +604,15 @@ def run_evaluate(
         raise ValueError("Comando esperado: evaluate")
 
     extractor = extractor or build_extractor(args)
+    model_name = getattr(extractor, "name", args.model)
+    effective_device = str(getattr(extractor, "device_info", None) or args.device)
     splits = load_splits(args.splits)
     mode = (
         "adapter"
         if args.adapter not in (None, "", "none")
         else "baseline"
     )
+    print(f"Modelo: {model_name} | device={effective_device}")
 
     print(f"Enroll da galeria de validação ({mode})...")
     val_gallery = enroll_from_split_items(splits["val"]["gallery"], extractor)
@@ -651,6 +652,7 @@ def run_evaluate(
         threshold=threshold,
         mode=mode,
         threshold_source=threshold_source,
+        device=effective_device,
     )
 
     detail_csv = save_metrics_csv(report, args.output_detail_csv)
@@ -683,8 +685,9 @@ def run_evaluate(
     payload["detail_csv"] = str(detail_csv)
     payload["summary_json"] = str(summary_json)
     payload["metrics_csv"] = str(table_csv)
-    payload["model"] = getattr(extractor, "name", args.model)
+    payload["model"] = model_name
     payload["adapter"] = args.adapter
+    payload["device"] = effective_device
     return payload
 
 
