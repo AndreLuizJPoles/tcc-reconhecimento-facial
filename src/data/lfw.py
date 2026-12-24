@@ -41,7 +41,7 @@ def _list_identity_images(identity_dir: Path) -> list[Path]:
     return sorted(
         path
         for path in identity_dir.iterdir()
-        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+        if path.is_file() and not path.is_symlink() and path.suffix.lower() in IMAGE_SUFFIXES
     )
 
 
@@ -50,13 +50,20 @@ def scan_lfw_identities(raw_dir: Path) -> dict[str, list[Path]]:
         raise ValueError(f"Pasta LFW raw inexistente: {raw_dir}")
 
     identities: dict[str, list[Path]] = {}
-    for identity_dir in sorted(path for path in raw_dir.iterdir() if path.is_dir()):
+    for identity_dir in sorted(
+        path for path in raw_dir.iterdir() if path.is_dir() and not path.is_symlink()
+    ):
         images = _list_identity_images(identity_dir)
         if images:
             identities[identity_dir.name] = images
     if not identities:
         raise ValueError(f"Nenhuma identidade com imagens em {raw_dir}")
     return identities
+
+
+def scan_identity_folders(raw_dir: Path) -> dict[str, list[Path]]:
+    """Lê identidades na convenção pasta-por-identidade (``<raw>/<id>/*``)."""
+    return scan_lfw_identities(raw_dir)
 
 
 def _download_url_to_file(url: str, destination: Path) -> None:
@@ -196,6 +203,7 @@ def build_splits(
     train_ratio: float = 0.6,
     val_ratio: float = 0.2,
     gallery_images_per_id: int = 1,
+    dataset: str = "lfw",
 ) -> dict:
     """Split por identidade (sem leak) + protocolo 1:N de teste.
 
@@ -295,7 +303,7 @@ def build_splits(
             )
 
     return {
-        "dataset": "lfw",
+        "dataset": dataset,
         "seed": seed,
         "min_images": min_images,
         "train_adapter": {

@@ -9,6 +9,8 @@ CosFace continua como placeholder na factory. O adaptador linear existe só para
 
 Hardware de referência do grupo: Ryzen 5700G + RTX 4060 (o adaptador usa CUDA se estiver disponível, senão CPU).
 
+Visão geral do caminho dos dados em dois diagramas curtos: [Diagrama de fluxo do pipeline](docs/DIAGRAMA_FLUXO.md).
+
 ## O que é ArcFace
 
 ArcFace (Additive Angular Margin Loss) mapeia cada rosto para um vetor numa hiperesfera e separa identidades pelo ângulo. Artigo: [ArcFace (CVPR 2019)](https://openaccess.thecvf.com/content_CVPR_2019/html/Deng_J_ArcFace_Additive_Angular_Margin_Loss_for_Deep_Face_Recognition_CVPR_2019_paper.html).
@@ -23,7 +25,7 @@ Fluxo por imagem:
 2. Alinhamento pelos landmarks
 3. Embedding ArcFace 512-D, normalizado em L2
 
-Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”.
+Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”. Se uma imagem tiver mais de uma face, o CLI exige `--face-index` explícito (não há seleção silenciosa); nas auditorias de fairness a escolha é `--multi-face-policy`, documentada em `tests/fairness_audit/README.MD`.
 
 ## Interface multi-modelo
 
@@ -84,6 +86,8 @@ python -m src.main prepare-lfw --archive caminho/lfw.tgz
 ```
 
 Licença/uso: o LFW é distribuição acadêmica de faces publicamente disponíveis; use só para pesquisa e não versione o dataset.
+
+Para datasets 1:N não-LFW já baixados localmente (`celeba`, `celeba_hq`, `vggface2`, `facescrub` ou `generic`), use `prepare-dataset --dataset ... --raw-dir <pasta local> --root <pasta>` para gerar `splits.json` no mesmo formato; `evaluate` e `train-adapter` rodam sem alteração. Não há download automático desses datasets, e imagens/anotações de identidade não devem ser versionadas nem redistribuídas. Detalhes, formatos, exclusões e avisos de licença em [docs/GUIA_TESTES_DATASETS.md](docs/GUIA_TESTES_DATASETS.md) (seção 8).
 
 ## Instalação
 

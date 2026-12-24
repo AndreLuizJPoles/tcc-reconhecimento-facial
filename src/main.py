@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from src.data.lfw import LFW_ROOT, load_splits, prepare_lfw
+from src.data.identity_datasets import SUPPORTED_DATASETS, prepare_identity_dataset
 from src.data.verification import (
     DEFAULT_VERIFICATION_DIR,
     VERIFICATION_BENCHMARKS,
@@ -175,6 +176,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--archive",
         default=None,
         help="Caminho local para lfw.tgz (pula o download pela rede).",
+    )
+
+    prepare_dataset_parser = subparsers.add_parser(
+        "prepare-dataset",
+        help=(
+            "Prepara dataset local (sem download) em 1:N: splits + gallery/query. "
+            "Aceita celeba, celeba_hq, vggface2 ou generic."
+        ),
+    )
+    prepare_dataset_parser.add_argument(
+        "--dataset",
+        choices=SUPPORTED_DATASETS,
+        required=True,
+        help="Layout de entrada: celeba, celeba_hq, vggface2 ou generic.",
+    )
+    prepare_dataset_parser.add_argument(
+        "--raw-dir",
+        required=True,
+        help="Pasta local já baixada (nada é baixado pela rede).",
+    )
+    prepare_dataset_parser.add_argument(
+        "--root",
+        default=None,
+        help="Pasta de saída (default: data/<dataset>).",
+    )
+    prepare_dataset_parser.add_argument(
+        "--min-images",
+        type=int,
+        default=5,
+        help="Mínimo de fotos por identidade no treino do adaptador.",
+    )
+    prepare_dataset_parser.add_argument("--seed", type=int, default=42)
+    prepare_dataset_parser.add_argument(
+        "--no-materialize",
+        action="store_true",
+        help="Não cria gallery/ e query/ a partir do split de teste.",
     )
 
     train_parser = subparsers.add_parser(
@@ -542,6 +579,52 @@ def run_prepare_lfw(argv: list[str] | None = None) -> dict:
     }
 
 
+def run_prepare_dataset(argv: list[str] | None = None) -> dict:
+    args = parse_args(argv)
+    if args.command != "prepare-dataset":
+        raise ValueError("Comando esperado: prepare-dataset")
+
+    root = Path(args.root) if args.root else Path("data") / args.dataset
+    report = prepare_identity_dataset(
+        root,
+        dataset=args.dataset,
+        raw_dir=args.raw_dir,
+        min_images=args.min_images,
+        seed=args.seed,
+        materialize=not args.no_materialize,
+    )
+    print(f"Dataset {report.dataset} em: {report.root}")
+    print(f"Identidades raw: {report.n_identities_raw}")
+    print(f"Linhas de anotação ignoradas: {report.ignored_annotation_lines}")
+    print(f"Train adapter: {report.n_train_identities} identidades")
+    print(
+        f"Val: {report.n_val_identities} | "
+        f"Test gallery: {report.n_test_gallery_identities}"
+    )
+    print(f"Open-set: {report.n_test_open_set_identities}")
+    print(f"Identidades escassas/ignoradas: {report.n_identities_ignored}")
+    print(
+        f"Galeria teste: {report.n_gallery_images} | "
+        f"Queries: {report.n_query_images}"
+    )
+    print(f"Splits: {report.splits_path}")
+    return {
+        "root": report.root,
+        "dataset": report.dataset,
+        "splits_path": report.splits_path,
+        "n_identities_raw": report.n_identities_raw,
+        "n_train_identities": report.n_train_identities,
+        "n_val_identities": report.n_val_identities,
+        "n_test_gallery_identities": report.n_test_gallery_identities,
+        "n_test_open_set_identities": report.n_test_open_set_identities,
+        "n_identities_ignored": report.n_identities_ignored,
+        "n_identities_scarce": report.n_identities_scarce,
+        "n_gallery_images": report.n_gallery_images,
+        "n_query_images": report.n_query_images,
+        "ignored_annotation_lines": report.ignored_annotation_lines,
+    }
+
+
 def run_train_adapter(
     argv: list[str] | None = None,
     extractor: FaceEmbedder | None = None,
@@ -825,6 +908,8 @@ def run(
         return run_identify(argv, extractor=extractor)
     if args.command == "prepare-lfw":
         return run_prepare_lfw(argv)
+    if args.command == "prepare-dataset":
+        return run_prepare_dataset(argv)
     if args.command == "train-adapter":
         return run_train_adapter(argv, extractor=extractor)
     if args.command == "evaluate":

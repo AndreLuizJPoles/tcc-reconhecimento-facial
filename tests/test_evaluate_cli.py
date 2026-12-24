@@ -8,9 +8,10 @@ from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
+import pytest
 
 from src.embedders.arcface import ArcFaceExtractor
-from src.main import run
+from src.main import run, run_evaluate, run_train_adapter
 
 
 def _write_jpg(path: Path) -> None:
@@ -371,4 +372,156 @@ def test_evaluate_records_effective_device_in_payload_json_and_csvs(
     assert detail_rows
     assert all(row["device"] == effective for row in detail_rows)
     assert f"device={effective}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("dataset", ["celeba", "generic"])
+def test_train_adapter_and_run_evaluate_with_non_lfw_splits(tmp_path, dataset) -> None:
+    """Splits de dataset nao-LFW (prepare-dataset) ja funcionam sem mudanca no CLI."""
+    root = tmp_path / dataset
+    splits_path = _tiny_splits(root)
+    splits = json.loads(splits_path.read_text(encoding="utf-8"))
+    splits["dataset"] = dataset
+    splits_path.write_text(json.dumps(splits), encoding="utf-8")
+
+    vectors = {
+        "alice": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "bob": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        "carol": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        "dave": np.array([0.7, 0.7, 0.0], dtype=np.float32),
+    }
+    queue: list[str] = []
+
+    def side_effect(image):
+        del image
+        return [_face(vectors[queue.pop(0)])]
+
+    app = MagicMock()
+    app.get.side_effect = side_effect
+    extractor = ArcFaceExtractor(app=app)
+    adapter_path = tmp_path / "adapter.pt"
+
+    # train-adapter: 4 imagens em train_adapter (mesmo formato do prepare-lfw)
+    queue.extend(["alice", "alice", "bob", "bob"])
+    train_payload = run_train_adapter(
+        [
+            "train-adapter",
+            "--splits", str(splits_path),
+            "--output", str(adapter_path),
+            "--epochs", "1",
+            "--batch-size", "2",
+            "--device", "cpu",
+        ],
+        extractor=extractor,
+    )
+    assert train_payload["n_samples"] == 4
+    assert adapter_path.exists()
+
+    # evaluate: val gallery + test gallery + 2 queries (threshold fixo)
+    queue.extend(["carol", "carol", "carol", "dave"])
+    extractor = ArcFaceExtractor(app=app)
+    eval_payload = run_evaluate(
+        [
+            "evaluate",
+            "--splits", str(splits_path),
+            "--adapter", "none",
+            "--model", "arcface",
+            "--threshold", "0.5",
+            "--metrics-csv", str(tmp_path / "metrics.csv"),
+            "--output-json", str(tmp_path / "summary.json"),
+            "--output-detail-csv", str(tmp_path / "detail.csv"),
+        ],
+        extractor=extractor,
+    )
+    assert eval_payload["mode"] == "baseline"
+    assert eval_payload["n_queries"] == 2
+    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["n_queries"] == 2
+    assert (tmp_path / "metrics.csv").exists()
+
+
+def test_facescrub_prepare_dataset_integrates_with_train_adapter_and_evaluate(tmp_path) -> None:
+    """Fluxo sintetico --dataset facescrub -> train-adapter -> evaluate (sem download)."""
+    raw = tmp_path / "facescrub_raw"
+    root = tmp_path / "facescrub"
+    annotations = {
+        "actors": ("actors_users_normal_bbox.txt", "actor_", "Actor"),
+        "actresses": ("actresses_users_normal_bbox.txt", "actress_", "Actress"),
+    }
+    for folder, (annotation_name, prefix, label) in annotations.items():
+        image_dir = raw / folder
+        image_dir.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for number in range(1, 4):
+            identity_id = f"nm{1000000 + (0 if folder == 'actors' else 100) + number}"
+            for index in range(3):
+                filename = f"{prefix}{number}_{index}.jpg"
+                _write_jpg(image_dir / filename)
+                lines.append(
+                    f"{label} {number} {identity_id} "
+                    f"https://example.com/{filename} 10 20 30 40"
+                )
+        (raw / annotation_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    prepare_payload = run(
+        [
+            "prepare-dataset",
+            "--dataset", "facescrub",
+            "--raw-dir", str(raw),
+            "--root", str(root),
+            "--min-images", "2",
+            "--seed", "42",
+        ]
+    )
+    assert prepare_payload["dataset"] == "facescrub"
+    splits_path = Path(prepare_payload["splits_path"])
+    assert splits_path.exists()
+    splits = json.loads(splits_path.read_text(encoding="utf-8"))
+    assert splits["dataset"] == "facescrub"
+    all_identities = (
+        splits["train_adapter"]["identities"]
+        + splits["val"]["identities"]
+        + splits["test"]["identities_in_gallery"]
+        + splits["test"]["identities_open_set"]
+    )
+    assert any(name.startswith("actor_") for name in all_identities)
+    assert any(name.startswith("actress_") for name in all_identities)
+
+    class _ConstantExtractor:
+        name = "arcface"
+        device_info = "cpu (ctx_id=-1)"
+
+        def extract(self, image):
+            del image
+            return [_face(np.array([0.0, 0.0, 1.0], dtype=np.float32))]
+
+    adapter_path = tmp_path / "facescrub_adapter.pt"
+    train_payload = run_train_adapter(
+        [
+            "train-adapter",
+            "--splits", str(splits_path),
+            "--output", str(adapter_path),
+            "--epochs", "1",
+            "--batch-size", "2",
+            "--device", "cpu",
+        ],
+        extractor=_ConstantExtractor(),
+    )
+    assert train_payload["n_samples"] >= 1
+    assert adapter_path.exists()
+
+    eval_payload = run_evaluate(
+        [
+            "evaluate",
+            "--splits", str(splits_path),
+            "--adapter", "none",
+            "--model", "arcface",
+            "--threshold", "0.5",
+            "--metrics-csv", str(tmp_path / "metrics.csv"),
+            "--output-json", str(tmp_path / "summary.json"),
+            "--output-detail-csv", str(tmp_path / "detail.csv"),
+        ],
+        extractor=_ConstantExtractor(),
+    )
+    assert eval_payload["mode"] == "baseline"
+    assert eval_payload["n_queries"] >= 1
+    assert (tmp_path / "summary.json").exists()
 

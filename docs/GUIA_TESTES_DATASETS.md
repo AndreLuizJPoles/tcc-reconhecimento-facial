@@ -44,8 +44,9 @@ Nos relatórios de verificação, confira o campo `device`: ele registra o **pro
 | AgeDB-30 | 1:1 (`.bin`) | Sim: `verify` | 16.488 imgs / 568 ids | Público para pesquisa; uso não comercial | Sim |
 | CALFW | 1:1 (`.bin`) | Sim: `verify` | ~12.174 imgs / 5.749 ids (cross-age) | Público para pesquisa; uso não comercial | Sim |
 | CPLFW | 1:1 (`.bin`) | Sim: `verify` | ~11.652 imgs / 5.749 ids (cross-pose) | Público para pesquisa; uso não comercial | Sim |
-| CelebA / CelebA-HQ (famosos) | 1:N | Não direto (converter p/ pastas por identidade) | 202.599 imgs (CelebA) / 30k (HQ) | Não comercial/pesquisa; não redistribuir; rótulos de identidade só mediante solicitação | Sim + conversão manual |
-| VGGFace2 subset (famosos) | 1:N / 1:1 | Não direto | grande (subset teste 500 ids) | Artigo no arXiv marca CC BY 4.0, mas o site da VGG não declara o mesmo termo para os arquivos; confirme antes de usar; links oficiais indisponíveis (espelho) | Sim (espelho) |
+| CelebA / CelebA-HQ (famosos) | 1:N | Sim: `prepare-dataset --dataset celeba` / `celeba_hq` + `evaluate` | 202.599 imgs (CelebA) / 30k (HQ) | Não comercial/pesquisa; não redistribuir; rótulos de identidade só mediante solicitação; citar Liu et al. 2015 / Cao et al. 2018 | Manual (local) |
+| VGGFace2 subset (famosos) | 1:N | Sim: `prepare-dataset --dataset vggface2` + `evaluate` | grande (subset teste 500 ids) | Uso acadêmico/não comercial; divergência de termos entre arXiv e site da VGG, **não** afirmar CC BY 4.0 dos arquivos; links oficiais indisponíveis (espelho) | Manual (local) |
+| FaceScrub (famosos) | 1:N | Sim: `prepare-dataset --dataset facescrub` + `evaluate` | ~106k imgs, ~530 ids (actors/actresses) | CC BY-NC 4.0; apenas arquivos locais do usuário, sem download nem redistribuição | Manual (local) |
 
 **Galeria de pessoas famosas (recomendada, já suportada):** LFW — as identidades são celebridades; o `prepare-lfw` cria `data/lfw/gallery` e `data/lfw/query` automaticamente. Alternativa manual: `data/gallery_famosos/<Nome>/foto.jpg`.
 
@@ -106,12 +107,55 @@ python -m src.main identify --image <foto_consulta.jpg> --index results/gallery_
 - Índices de galeria: `results/gallery*.npz` (não versionar).
 
 ## 7) Lacunas conhecidas (confirmadas no código)
-- `evaluate/prepare-lfw` são focados no layout LFW; CelebA/VGGFace2 exigem conversão manual para pastas por identidade.
+- `prepare-lfw`/`evaluate` continuam focados no layout LFW. Para datasets 1:N não-LFW, use `prepare-dataset` (seção 8) sobre uma pasta local já baixada manualmente; **não** há download automático de CelebA, CelebA-HQ, VGGFace2 nem FaceScrub.
+- Os cinco `.bin` de verificação 1:1 (`lfw`, `cfp_fp`, `agedb_30`, `calfw`, `cplfw`) já são cobertos por `VERIFICATION_BENCHMARKS` / `prepare-verification` / `verify` (seção 4.1), sem depender de `prepare-lfw`.
 - `insightface/buffalo_l` já está baixado em `~/.insightface/models/buffalo_l` nesta máquina (autorização prévia do usuário) e foi validado em CPU e GPU; em outra máquina, trate o download como sujeito a permissão.
 - `.venv` do projeto pode estar quebrada; dependências pesadas (torch/insightface/onnxruntime) precisam estar instaladas.
 - Limiar 0.45 é provisório/não calibrado; calibre por modelo/dataset.
 
-## 8) Checklist de fechamento do ciclo
+## 8) Adaptação para outros datasets 1:N
+
+`prepare-dataset` converte um dataset local para `<root>/splits.json` no **mesmo formato** do `prepare-lfw` (`train_adapter`, `val`, `test` com galeria/queries). Nada é baixado: o download é manual e depende de autorização do usuário. Depois, `evaluate` e `train-adapter` rodam sem alteração de código.
+
+**CelebA** (Liu et al. 2015): imagens em `<raw>/img_align_celeba/` (ou `img_celeba/`) e anotação em `<raw>/Anno/identity_CelebA.txt` (aceita também `<raw>/identity_CelebA.txt`), uma linha por imagem no formato `<arquivo> <id>`, ex.: `000001.jpg 2880`. **CelebA-HQ** (Cao et al. 2018) usa o mesmo conversor plano, com `<raw>/CelebA-HQ-img/` (30k jpg) e `<raw>/CelebA-HQ-identity.txt` (`<arquivo> <id>`). Não é pasta-por-identidade.
+
+```powershell
+python -m src.main prepare-dataset --dataset celeba --raw-dir <pasta-do-celeba> --root data/celeba --min-images 3 --seed 42
+python -m src.main evaluate --splits data/celeba/splits.json --model arcface --metrics-csv results/metrics.csv --output-json results/evaluation_celeba_arcface.json --output-detail-csv results/evaluation_celeba_arcface_detail.csv
+
+python -m src.main prepare-dataset --dataset celeba_hq --raw-dir <pasta-do-celeba-hq> --root data/celeba_hq --min-images 3 --seed 42
+python -m src.main evaluate --splits data/celeba_hq/splits.json --model auraface --metrics-csv results/metrics.csv --output-json results/evaluation_celeba_hq_auraface.json --output-detail-csv results/evaluation_celeba_hq_auraface_detail.csv
+```
+
+**VGGFace2 subset**: pastas `train/` e `test/` com subpastas por identidade (`n000001/0001_01.jpg`). O layout `generic` atende se `--raw-dir` apontar para `<VGGFace2>/test` (ou `train`); apontando para a raiz com subpasta `test/`, `test/` é usada por padrão.
+
+```powershell
+python -m src.main prepare-dataset --dataset vggface2 --raw-dir <VGGFace2>/test --root data/vggface2 --min-images 3 --seed 42
+python -m src.main train-adapter --splits data/vggface2/splits.json --output results/adapters/vggface2_linear.pt --device cpu
+python -m src.main evaluate --splits data/vggface2/splits.json --model arcface --adapter results/adapters/vggface2_linear.pt --metrics-csv results/metrics.csv --output-json results/evaluation_vggface2_arcface.json --output-detail-csv results/evaluation_vggface2_arcface_detail.csv
+```
+
+> **Licença e privacidade:** não versionar nem redistribuir imagens ou anotações de identidade; cite Liu et al. 2015 (CelebA) e Cao et al. 2018 (CelebA-HQ). As identidades do CelebA só são obtidas mediante solicitação aos autores. VGGFace2 é para uso acadêmico/não comercial: há divergência de termos entre o arXiv e o site da VGG, portanto **não** afirme CC BY 4.0 para os arquivos.
+
+**FaceScrub** (`--dataset facescrub`): pastas `<raw>/actors/` e `<raw>/actresses/` com anotações `<raw>/actors_users_normal_bbox.txt` e `<raw>/actresses_users_normal_bbox.txt`. Aceita o TSV oficial de 6 colunas (`nome<TAB>image_id<TAB>face_id<TAB>url<TAB>(x1,y1,x2,y2)<TAB>sha256`, identidade `<actor_|actress_><nome_com_underscores>`, imagens em `<nome_com_underscores>/` ou `faces/`) e a convenção legada por espaços (`<nome> <id> <url> <x> <y> <w> <h>`, id `nm...` -> `actor_<id>`/`actress_<id>`). Somente basename da URL é usado para localizar arquivos, nunca a URL como caminho. Use `--min-images` baixo: das ~106k imagens, muitas identidades têm poucas fotos e seriam descartadas. Somente arquivos locais do usuário, sem download nem redistribuição; licença **CC BY-NC 4.0** (Ng & Deng, 2014).
+
+```powershell
+python -m src.main prepare-dataset --dataset facescrub --raw-dir <pasta-local-do-facescrub> --root data/facescrub --min-images 2 --seed 42
+python -m src.main evaluate --splits data/facescrub/splits.json --model arcface --metrics-csv results/metrics.csv --output-json results/evaluation_facescrub_arcface.json --output-detail-csv results/evaluation_facescrub_arcface_detail.csv
+```
+
+### O que fica fora (e por quê)
+
+"Todos os datasets famosos" não é atingível localmente neste projeto. Fora do `prepare-dataset`:
+- **RFW**: protocolo 1:1 de fairness (4 grupos, 10 splits). Forçar `build_splits` criaria uma galeria 1:N artificial e risco de leak; pertence à auditoria de fairness, não ao pipeline 1:N.
+- **IJB-A/B/C, IJB-S, TinyFace, WebFace260M**: disponibilidade/protocolo ou escala incompatível com execução local (IJB foi descontinuado pelo NIST em 14/03/2023; TinyFace/WebFace260M exigem acesso e recursos fora do escopo).
+- **MegaFace**: descomissionado.
+- **NIST FRTE**: somente submissão, não distribuição local.
+- **YTF**: dataset de vídeo, não de imagens estáticas.
+
+Fontes oficiais/levantadas: [Deep Face Recognition Survey (arXiv:1804.06655, Tab. XII)](https://arxiv.org/abs/1804.06655), [A Survey of Face Recognition (arXiv:2212.13038, Tab. 2)](https://arxiv.org/abs/2212.13038), [face-benchmark.org](https://face-benchmark.org/) e páginas oficiais dos datasets (LFW, InsightFace Dataset Zoo, CelebA, CelebA-HQ, VGG, FaceScrub, NIST).
+
+## 9) Checklist de fechamento do ciclo
 - [ ] Datasets listados e permissão de download registrada.
 - [ ] `verify` rodado para arcface e auraface nos `.bin` disponíveis (resultados em `results/verification/<modelo>/`).
 - [ ] `evaluate` 1:N rodado para arcface e auraface no LFW (métricas em `results/`).
