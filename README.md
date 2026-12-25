@@ -87,7 +87,7 @@ python -m src.main prepare-lfw --archive caminho/lfw.tgz
 
 Licença/uso: o LFW é distribuição acadêmica de faces publicamente disponíveis; use só para pesquisa e não versione o dataset.
 
-Para datasets 1:N não-LFW já baixados localmente (`celeba`, `celeba_hq`, `vggface2`, `facescrub` ou `generic`), use `prepare-dataset --dataset ... --raw-dir <pasta local> --root <pasta>` para gerar `splits.json` no mesmo formato; `evaluate` e `train-adapter` rodam sem alteração. Não há download automático desses datasets, e imagens/anotações de identidade não devem ser versionadas nem redistribuídas. Detalhes, formatos, exclusões e avisos de licença em [docs/GUIA_TESTES_DATASETS.md](docs/GUIA_TESTES_DATASETS.md) (seção 8).
+Para outros datasets 1:N, o comando simples com auto-download é `python -m src.main prepare-dataset --dataset lfw`, seguido de `python -m src.main evaluate --splits data/lfw/splits.json --model arcface`. Os `.bin` 1:1 (`lfw`, `cfp_fp`, `agedb_30`, `calfw`, `cplfw`) usam `prepare-verification` + `verify`. CelebA, CelebA-HQ, VGGFace2, FaceScrub e `generic` exigem download manual e `prepare-dataset --dataset <nome> --raw-dir <pasta local>` por licença/registro, sem download automático nem redistribuição (o LFW é o único com download automático em `prepare-dataset`). Saídas padrão em `data/<nome>/` ficam fora do Git. Detalhes, formatos, exclusões e avisos de licença em [docs/GUIA_TESTES_DATASETS.md](docs/GUIA_TESTES_DATASETS.md) (seção 8).
 
 ## Instalação
 

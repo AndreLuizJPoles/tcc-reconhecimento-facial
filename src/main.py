@@ -181,20 +181,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     prepare_dataset_parser = subparsers.add_parser(
         "prepare-dataset",
         help=(
-            "Prepara dataset local (sem download) em 1:N: splits + gallery/query. "
-            "Aceita celeba, celeba_hq, vggface2 ou generic."
+            "Prepara dataset em 1:N: splits + gallery/query. "
+            "Baixa automaticamente apenas lfw quando --raw-dir não é informado; "
+            "os demais exigem download manual com --raw-dir. "
+            "Benchmarks 1:1 (.bin) usam prepare-verification."
         ),
     )
     prepare_dataset_parser.add_argument(
         "--dataset",
         choices=SUPPORTED_DATASETS,
         required=True,
-        help="Layout de entrada: celeba, celeba_hq, vggface2 ou generic.",
+        help="Layout de entrada: celeba, celeba_hq, vggface2, generic, lfw ou facescrub.",
     )
     prepare_dataset_parser.add_argument(
         "--raw-dir",
-        required=True,
-        help="Pasta local já baixada (nada é baixado pela rede).",
+        default=None,
+        help="Pasta local já baixada (sem tocar na rede).",
+    )
+    prepare_dataset_parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Força tentativa de auto-download (padrão quando --raw-dir é omitido).",
+    )
+    prepare_dataset_parser.add_argument(
+        "--no-download",
+        action="store_true",
+        help="Nunca baixa; exige --raw-dir apontando para dados locais.",
     )
     prepare_dataset_parser.add_argument(
         "--root",
@@ -579,16 +591,102 @@ def run_prepare_lfw(argv: list[str] | None = None) -> dict:
     }
 
 
+# Orientação para datasets com portão de registro/licença ou layout próprio do usuário.
+MANUAL_DOWNLOAD_GUIDANCE: dict[str, str] = {
+    "celeba": (
+        "CelebA exige registro e as anotações de identidade são liberadas mediante solicitação. "
+        "Baixe img_align_celeba/ e Anno/identity_CelebA.txt em "
+        "https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html e execute "
+        "python -m src.main prepare-dataset --dataset celeba --raw-dir CAMINHO"
+    ),
+    "celeba_hq": (
+        "CelebA-HQ exige aceite de termos e download manual. "
+        "Baixe CelebA-HQ-img/ e CelebA-HQ-identity.txt da origem oficial "
+        "(https://github.com/NVlabs/CelebA-HQ) e execute "
+        "python -m src.main prepare-dataset --dataset celeba_hq --raw-dir CAMINHO"
+    ),
+    "vggface2": (
+        "VGGFace2 exige registro e uso acadêmico/não comercial. "
+        "Baixe o subset desejado em https://www.robots.ox.ac.uk/~vgg/data/vgg_face2/ "
+        "e execute python -m src.main prepare-dataset --dataset vggface2 --raw-dir CAMINHO "
+        "(aponte para test/ ou para a raiz com subpasta test/)"
+    ),
+    "facescrub": (
+        "FaceScrub exige solicitação aos autores. "
+        "Baixe actors/ e actresses/ com seus arquivos_users_normal_bbox.txt "
+        "(http://vintage.winklerbros.net/facescrub.html) e execute "
+        "python -m src.main prepare-dataset --dataset facescrub --raw-dir CAMINHO"
+    ),
+    "generic": (
+        "O dataset genérico não tem fonte oficial de download. "
+        "Organize pastas por identidade (<pasta>/<id>/*.jpg) e execute "
+        "python -m src.main prepare-dataset --dataset generic --raw-dir CAMINHO"
+    ),
+}
+
+def _download_dataset(dataset: str, raw_dir: Path | None, download: bool) -> Path:
+    """Resolve a pasta raw para prepare-dataset, baixando somente LFW.
+
+    CelebA e os demais exigem download manual com --raw-dir por licença/registro.
+    Benchmarks 1:1 (.bin: cfp_fp, agedb_30, calfw, cplfw) pertencem a
+    prepare-verification e não são aceitos aqui.
+    """
+    if raw_dir is not None:
+        return Path(raw_dir)
+
+    if not download:
+        raise ValueError(
+            "É necessário informar --raw-dir quando --no-download é usado."
+        )
+
+    if dataset in MANUAL_DOWNLOAD_GUIDANCE:
+        raise ValueError(
+            f"Download automático não disponível para {dataset}. "
+            + MANUAL_DOWNLOAD_GUIDANCE[dataset]
+        )
+
+    if dataset != "lfw":
+        raise ValueError(f"Download automático não implementado para {dataset}.")
+
+    target = Path("data") / dataset / "raw"
+    try:
+        from src.data.lfw import download_lfw
+
+        download_lfw(target)
+        return target
+    except Exception as error:
+        # Não deixa pastas parciais/enganosas quando o download falha.
+        import shutil
+
+        shutil.rmtree(target, ignore_errors=True)
+        parent = target.parent
+        if parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+        for leftover in (parent / "lfw.tgz.part", parent / "lfw.tgz"):
+            leftover.unlink(missing_ok=True)
+        raise ValueError(
+            f"Falha ao baixar LFW: {error}. "
+            "Baixe lfw.tgz manualmente e execute "
+            "python -m src.main prepare-dataset --dataset lfw --raw-dir CAMINHO"
+        ) from error
+
+
 def run_prepare_dataset(argv: list[str] | None = None) -> dict:
     args = parse_args(argv)
     if args.command != "prepare-dataset":
         raise ValueError("Comando esperado: prepare-dataset")
 
+    if args.no_download and args.download:
+        raise ValueError("Não use --download junto com --no-download.")
+
+    should_download = args.download or (args.raw_dir is None and not args.no_download)
+    raw_dir = _download_dataset(args.dataset, args.raw_dir, should_download)
+
     root = Path(args.root) if args.root else Path("data") / args.dataset
     report = prepare_identity_dataset(
         root,
         dataset=args.dataset,
-        raw_dir=args.raw_dir,
+        raw_dir=raw_dir,
         min_images=args.min_images,
         seed=args.seed,
         materialize=not args.no_materialize,

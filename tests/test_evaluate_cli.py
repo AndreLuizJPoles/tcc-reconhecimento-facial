@@ -4,7 +4,7 @@ import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -521,6 +521,96 @@ def test_facescrub_prepare_dataset_integrates_with_train_adapter_and_evaluate(tm
         ],
         extractor=_ConstantExtractor(),
     )
+    assert eval_payload["mode"] == "baseline"
+    assert eval_payload["n_queries"] >= 1
+    assert (tmp_path / "summary.json").exists()
+
+
+@pytest.mark.parametrize("dataset", ["celeba", "celeba_hq", "vggface2", "facescrub", "generic"])
+def test_prepare_dataset_manual_download_falha_sem_criar_pastas(tmp_path, monkeypatch, dataset) -> None:
+    """Datasets com portão/licença exigem --raw-dir e não criam pastas vazias."""
+    monkeypatch.chdir(tmp_path)
+    with patch("urllib.request.urlopen", side_effect=AssertionError("rede não deve ser tocada")):
+        with pytest.raises(ValueError, match="--raw-dir"):
+            run(["prepare-dataset", "--dataset", dataset, "--download"])
+        with pytest.raises(ValueError, match="--raw-dir"):
+            run(["prepare-dataset", "--dataset", dataset])
+    assert not (tmp_path / "data").exists()
+
+
+def test_prepare_dataset_download_e_no_download_sao_incompativeis(tmp_path) -> None:
+    with pytest.raises(ValueError, match="--no-download"):
+        run(
+            [
+                "prepare-dataset",
+                "--dataset", "lfw",
+                "--download",
+                "--no-download",
+                "--root", str(tmp_path / "lfw"),
+            ]
+        )
+
+
+def test_prepare_dataset_lfw_auto_download_mockado_integra_com_evaluate(tmp_path, monkeypatch) -> None:
+    """Fluxo CLI --dataset lfw (rede mockada) -> evaluate, sem baixar LFW real."""
+    import io
+    import tarfile
+
+    monkeypatch.chdir(tmp_path)
+    ok, encoded = cv2.imencode(".jpg", np.zeros((32, 32, 3), dtype=np.uint8))
+    assert ok
+    jpg = encoded.tobytes()
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w:gz") as archive:
+        for identity in ("alice", "bob", "carol", "dave"):
+            for index in range(4):
+                name = f"lfw/{identity}/{identity}_{index:04d}.jpg"
+                info = tarfile.TarInfo(name)
+                info.size = len(jpg)
+                archive.addfile(info, io.BytesIO(jpg))
+    tgz_payload = bundle.getvalue()
+
+    def fake_urlopen(request, timeout=120):
+        del timeout
+        return io.BytesIO(tgz_payload)
+
+    class _ConstantExtractor:
+        name = "arcface"
+        device_info = "cpu (ctx_id=-1)"
+
+        def extract(self, image):
+            del image
+            return [_face(np.array([0.0, 0.0, 1.0], dtype=np.float32))]
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        prepare_payload = run(
+            [
+                "prepare-dataset",
+                "--dataset", "lfw",
+                "--root", str(tmp_path / "data" / "lfw"),
+                "--min-images", "2",
+                "--seed", "42",
+            ]
+        )
+        assert prepare_payload["dataset"] == "lfw"
+        splits_path = Path(prepare_payload["splits_path"])
+        assert splits_path.exists()
+        assert json.loads(splits_path.read_text(encoding="utf-8"))["dataset"] == "lfw"
+
+        eval_payload = run_evaluate(
+            [
+                "evaluate",
+                "--splits", str(splits_path),
+                "--adapter", "none",
+                "--model", "arcface",
+                "--threshold", "0.5",
+                "--metrics-csv", str(tmp_path / "metrics.csv"),
+                "--output-json", str(tmp_path / "summary.json"),
+                "--output-detail-csv", str(tmp_path / "detail.csv"),
+            ],
+            extractor=_ConstantExtractor(),
+        )
+
     assert eval_payload["mode"] == "baseline"
     assert eval_payload["n_queries"] >= 1
     assert (tmp_path / "summary.json").exists()

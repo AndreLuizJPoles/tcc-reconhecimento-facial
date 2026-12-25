@@ -446,6 +446,7 @@ IDENTITY_DATASET_ADAPTERS: dict[str, IdentityDatasetAdapter] = {
     ),
     "vggface2": IdentityDatasetAdapter(name="vggface2", scan=_scan_vggface2),
     "generic": IdentityDatasetAdapter(name="generic", scan=_scan_generic),
+    "lfw": IdentityDatasetAdapter(name="lfw", scan=_scan_generic),
     "facescrub": IdentityDatasetAdapter(
         name="facescrub",
         image_candidates=tuple(dirname for dirname, _, _ in _FACESCRUB_LAYOUTS),

@@ -67,7 +67,7 @@ def _make_source(
     scarce: int = 0,
 ) -> None:
     ids = [f"id{index:02d}" for index in range(n_ids)]
-    if dataset == "generic":
+    if dataset in ("generic", "lfw"):
         for identity in ids:
             for photo in range(per_id):
                 _write_image(raw / identity / f"{identity}_{photo}.jpg")
@@ -790,3 +790,135 @@ def test_facescrub_errors_for_missing_folders_or_zero_valid(tmp_path: Path) -> N
         prepare_identity_dataset(
             tmp_path / "out2", dataset="facescrub", raw_dir=raw2, min_images=1
         )
+
+
+# --- Auto-download (somente LFW; rede sempre mockada) ---
+
+
+def test_prepare_dataset_lfw_auto_download_without_raw_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.data.lfw as lfw_module
+
+    calls: list[Path] = []
+
+    def fake_download_lfw(raw_dir: Path, **kwargs) -> Path:
+        calls.append(Path(raw_dir))
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        for identity in ("A", "B", "C"):
+            folder = raw_dir / identity
+            folder.mkdir(parents=True, exist_ok=True)
+            for index in range(3):
+                (folder / f"{identity}_{index}.jpg").write_bytes(FAKE_JPG)
+        return raw_dir
+
+    monkeypatch.setattr(lfw_module, "download_lfw", fake_download_lfw)
+    monkeypatch.chdir(tmp_path)
+
+    payload = run(["prepare-dataset", "--dataset", "lfw", "--min-images", "3"])
+    assert len(calls) == 1
+    assert calls[0] == Path("data/lfw/raw")
+    assert payload["n_identities_raw"] == 3
+    assert (tmp_path / "data" / "lfw" / "splits.json").is_file()
+
+
+def test_prepare_dataset_raw_dir_never_uses_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.main as main_module
+
+    raw = tmp_path / "raw lfw"
+    for identity in ("A", "B", "C"):
+        folder = raw / identity
+        for index in range(3):
+            _write_image(folder / f"{identity}_{index}.jpg")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("rede não deve ser usada com --raw-dir")
+
+    monkeypatch.setattr("urllib.request.urlopen", boom)
+    monkeypatch.setattr("urllib.request.urlretrieve", boom)
+
+    payload = run(
+        [
+            "prepare-dataset",
+            "--dataset",
+            "lfw",
+            "--raw-dir",
+            str(raw),
+            "--root",
+            str(tmp_path / "out"),
+            "--min-images",
+            "3",
+        ]
+    )
+    assert payload["n_identities_raw"] == 3
+
+
+def test_prepare_dataset_no_download_without_raw_dir_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.main as main_module
+
+    def boom(*args, **kwargs):
+        raise AssertionError("rede não deve ser usada com --no-download")
+
+    monkeypatch.setattr("urllib.request.urlopen", boom)
+    monkeypatch.setattr("urllib.request.urlretrieve", boom)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="--raw-dir"):
+        run(["prepare-dataset", "--dataset", "lfw", "--no-download"])
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    ["celeba", "celeba_hq", "vggface2", "facescrub", "generic"],
+)
+def test_prepare_dataset_gated_datasets_fail_with_guidance(
+    dataset: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args, **kwargs):
+        raise AssertionError("rede não deve ser usada em dataset com portão")
+
+    monkeypatch.setattr("urllib.request.urlopen", boom)
+    monkeypatch.setattr("urllib.request.urlretrieve", boom)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="--raw-dir") as info:
+        run(["prepare-dataset", "--dataset", dataset])
+    assert "http" in str(info.value) or dataset == "generic"
+    assert not (tmp_path / "data" / dataset).exists()
+
+
+def test_prepare_dataset_download_and_no_download_flags_conflict() -> None:
+    with pytest.raises(ValueError, match="--no-download"):
+        run(["prepare-dataset", "--dataset", "lfw", "--download", "--no-download"])
+
+
+def test_prepare_dataset_network_failure_leaves_no_splits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falha parcial (imagens extraídas, anotação ausente) não deixa lixo nem splits."""
+    import src.data.lfw as lfw_module
+
+    def fake_download_lfw(raw_dir: Path, **kwargs) -> Path:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        folder = raw_dir / "A"
+        folder.mkdir()
+        for index in range(3):
+            (folder / f"A_{index}.jpg").write_bytes(FAKE_JPG)
+        raise OSError("rede caiu no meio da anotação")
+
+    monkeypatch.setattr(lfw_module, "download_lfw", fake_download_lfw)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="Falha ao baixar LFW"):
+        run(["prepare-dataset", "--dataset", "lfw"])
+    root = tmp_path / "data" / "lfw"
+    assert not (root / "splits.json").exists()
+    assert not (root / "gallery").exists()
+    assert not (root / "query").exists()
+    assert not (root / "lfw.tgz.part").exists()
+    assert not root.exists()
+
