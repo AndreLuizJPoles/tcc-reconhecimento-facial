@@ -1,8 +1,9 @@
 """Figuras comparativas da verificação 1:1 (NBR 6022:2018 / Facens RICT).
 
 Lê ``results/verification/<modelo>/*.json`` e ``*_roc.json`` de cada pasta
-de modelo e gera gráficos em PNG 300 DPI, sem título interno (o número e
-o título da figura ficam no texto do artigo).
+de modelo e gera gráficos em PNG 300 DPI, sem título geral (o número e
+o título da figura ficam no texto do artigo). Rótulos de subpainel
+(nomes dos benchmarks) são mantidos.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from src.data.verification import VERIFICATION_BENCHMARKS
-from src.verification import load_saved_benchmark_payloads
+from src.verification import _benchmark_slug, load_saved_benchmark_payloads
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,7 @@ def discover_models(results_dir: str | Path) -> list[str]:
     for child in sorted(folder.iterdir()):
         if not child.is_dir():
             continue
-        if load_saved_benchmark_payloads(child):
+        if _load_benchmark_payloads(child):
             found.append(child.name)
     return order_models(found)
 
@@ -187,27 +188,52 @@ def _as_float(value: object, default: float = float("nan")) -> float:
         return default
 
 
-def _tar_value(payload: dict[str, object], key: str) -> float:
+def _tar_value(payload: dict[str, object], key: str, *, source: str) -> float:
     tar = payload.get("tar_at_far") or {}
+    raw: object | None = None
     if isinstance(tar, dict) and key in tar:
-        return _as_float(tar[key])
-    csv_key = f"tar_at_far_{key}"
-    if csv_key in payload:
-        return _as_float(payload[csv_key])
-    return float("nan")
+        raw = tar[key]
+    else:
+        csv_key = f"tar_at_far_{key}"
+        if csv_key in payload:
+            raw = payload[csv_key]
+    if raw is None or raw == "":
+        raise ValueError(f"{source}: tar_at_far[{key}] ausente.")
+    value = _as_float(raw)
+    if not np.isfinite(value):
+        raise ValueError(f"{source}: tar_at_far[{key}] inválido.")
+    return value
+
+
+def _load_benchmark_payloads(folder: Path) -> list[dict[str, object]]:
+    try:
+        return load_saved_benchmark_payloads(folder)
+    except json.JSONDecodeError as error:
+        for path in sorted(folder.glob("*.json")):
+            if path.name == "summary.json" or path.name.endswith("_roc.json"):
+                continue
+            try:
+                json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as inner:
+                raise ValueError(f"JSON inválido em {path}: {inner}") from inner
+        raise ValueError(f"JSON de benchmark inválido em {folder}: {error}") from error
 
 
 def load_roc_curve(path: Path) -> RocCurve | None:
     if not path.is_file():
         return None
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"JSON inválido em {path}: {error}") from error
     if not isinstance(payload, dict):
         raise ValueError(f"{path} não é uma curva ROC JSON.")
     fpr = np.asarray(payload.get("fpr") or [], dtype=float)
     tpr = np.asarray(payload.get("tpr") or [], dtype=float)
     if fpr.size == 0 or tpr.size == 0 or fpr.size != tpr.size:
-        logger.warning("ROC inválida em %s; curva omitida.", path)
-        return None
+        raise ValueError(f"ROC inválida em {path}: fpr/tpr vazios ou de tamanhos diferentes.")
+    if not (np.isfinite(fpr).all() and np.isfinite(tpr).all()):
+        raise ValueError(f"ROC com pontos não finitos em {path}.")
     return RocCurve(fpr=fpr, tpr=tpr, auc=_as_float(payload.get("auc")))
 
 
@@ -219,15 +245,16 @@ def load_model_metrics(
 ) -> list[BenchmarkMetrics]:
     folder = Path(model_dir)
     model_name = model or folder.name
-    payloads = load_saved_benchmark_payloads(folder)
+    payloads = _load_benchmark_payloads(folder)
     wanted = set(benchmarks) if benchmarks is not None else None
     records: list[BenchmarkMetrics] = []
     for payload in payloads:
-        benchmark = str(payload.get("benchmark") or "")
+        benchmark = _benchmark_slug(str(payload.get("benchmark") or ""))
         if not benchmark:
             continue
         if wanted is not None and benchmark not in wanted:
             continue
+        source = f"{folder / (benchmark + '.json')}"
         roc = load_roc_curve(folder / f"{benchmark}_roc.json")
         if roc is None:
             logger.info(
@@ -235,16 +262,21 @@ def load_model_metrics(
                 model_name,
                 benchmark,
             )
+        accuracy_std = (
+            _as_float(payload.get("accuracy_std"))
+            if "accuracy_std" in payload
+            else float("nan")
+        )
         records.append(
             BenchmarkMetrics(
                 model=str(payload.get("model") or model_name),
                 benchmark=benchmark,
                 accuracy_mean=_as_float(payload.get("accuracy_mean")),
-                accuracy_std=_as_float(payload.get("accuracy_std"), 0.0),
+                accuracy_std=accuracy_std,
                 auc=_as_float(payload.get("auc")),
                 eer=_as_float(payload.get("eer")),
-                tar_at_far_1e3=_tar_value(payload, "1e-03"),
-                tar_at_far_1e4=_tar_value(payload, "1e-04"),
+                tar_at_far_1e3=_tar_value(payload, "1e-03", source=source),
+                tar_at_far_1e4=_tar_value(payload, "1e-04", source=source),
                 roc=roc,
             )
         )
@@ -449,6 +481,17 @@ def _grouped_bars(
     axis.set_xlabel("Benchmark")
     if ylim is not None:
         axis.set_ylim(*ylim)
+        if ylim[0] > 0.0:
+            axis.text(
+                0.0,
+                -0.16,
+                f"Eixo cortado: origem em {ylim[0]:.1f}%",
+                transform=axis.transAxes,
+                ha="left",
+                va="top",
+                fontsize=8,
+                color="#444444",
+            )
     axis.legend(loc="best")
     axis.grid(True, axis="y")
     axis.grid(False, axis="x")
@@ -468,8 +511,9 @@ def plot_accuracy_by_benchmark(
     stds = 100.0 * _metric_matrix(
         models, benchmarks, data, lambda record: record.accuracy_std
     )
-    lows = (means - stds).ravel()
-    highs = (means + stds).ravel()
+    finite_stds = np.where(np.isfinite(stds), stds, 0.0)
+    lows = (means - finite_stds).ravel()
+    highs = (means + finite_stds).ravel()
     ylim = _focused_ylim(np.concatenate([lows, highs]), floor=0.0, ceiling=100.0)
 
     figure, axis = plt.subplots(figsize=(8.6, 4.8))
@@ -478,7 +522,7 @@ def plot_accuracy_by_benchmark(
         models,
         benchmarks,
         means,
-        errors=stds,
+        errors=np.where(np.isfinite(stds), stds, 0.0),
         ylabel="Acurácia (%)",
         ylim=ylim,
     )
@@ -486,11 +530,48 @@ def plot_accuracy_by_benchmark(
     return _save_figure(figure, Path(output_path), dpi)
 
 
-def _clip_roc_for_log(fpr: np.ndarray, tpr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    clipped_fpr = np.clip(np.asarray(fpr, dtype=float), ROC_FPR_MIN, ROC_FPR_MAX)
-    clipped_tpr = np.asarray(tpr, dtype=float)
-    order = np.argsort(clipped_fpr, kind="mergesort")
-    return clipped_fpr[order], clipped_tpr[order]
+def _roc_for_log(fpr: np.ndarray, tpr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Recorta a ROC em FAR >= 1e-4, sem deslocar pontos de FAR=0.
+
+    Mantém o maior TAR em cada FPR e a envoltória monotônica, para o
+    gráfico em escala log não inventar um salto vertical no limite do eixo.
+    """
+    fpr_arr = np.asarray(fpr, dtype=float)
+    tpr_arr = np.asarray(tpr, dtype=float)
+    mask = (
+        np.isfinite(fpr_arr)
+        & np.isfinite(tpr_arr)
+        & (fpr_arr >= ROC_FPR_MIN)
+        & (fpr_arr <= ROC_FPR_MAX)
+    )
+    fpr_arr = fpr_arr[mask]
+    tpr_arr = tpr_arr[mask]
+    if fpr_arr.size == 0:
+        return fpr_arr, tpr_arr
+    order = np.argsort(fpr_arr, kind="mergesort")
+    fpr_arr = fpr_arr[order]
+    tpr_arr = tpr_arr[order]
+    unique_fpr: list[float] = []
+    unique_tpr: list[float] = []
+    index = 0
+    while index < fpr_arr.size:
+        stop = index
+        best = float(tpr_arr[index])
+        while stop + 1 < fpr_arr.size and fpr_arr[stop + 1] == fpr_arr[index]:
+            stop += 1
+            best = max(best, float(tpr_arr[stop]))
+        unique_fpr.append(float(fpr_arr[index]))
+        unique_tpr.append(best)
+        index = stop + 1
+    envelope = np.maximum.accumulate(np.asarray(unique_tpr, dtype=float))
+    return np.asarray(unique_fpr, dtype=float), envelope
+
+
+def _roc_grid_shape(n_benchmarks: int) -> tuple[int, int]:
+    n_panels = max(n_benchmarks, 0) + 1
+    cols = 3 if n_panels >= 3 else max(n_panels, 1)
+    rows = int(np.ceil(n_panels / cols))
+    return rows, cols
 
 
 def plot_roc_comparison(
@@ -501,27 +582,35 @@ def plot_roc_comparison(
     *,
     dpi: int = DEFAULT_DPI,
 ) -> Path:
-    figure, axes = plt.subplots(2, 3, figsize=(11.4, 7.4))
-    flat_axes = list(axes.ravel())
+    rows, cols = _roc_grid_shape(len(benchmarks))
+    figure, axes = plt.subplots(rows, cols, figsize=(3.8 * cols, 3.7 * rows))
+    flat_axes = list(np.atleast_1d(axes).ravel())
     legend_handles = []
     legend_labels = []
 
-    for index, benchmark in enumerate(benchmarks[:5]):
+    for index, benchmark in enumerate(benchmarks):
         axis = flat_axes[index]
         for model_index, model in enumerate(models):
             record = data.get(model, {}).get(benchmark)
             if record is None or record.roc is None:
                 continue
-            fpr, tpr = _clip_roc_for_log(record.roc.fpr, record.roc.tpr)
+            fpr, tpr = _roc_for_log(record.roc.fpr, record.roc.tpr)
+            if fpr.size == 0:
+                logger.warning(
+                    "ROC de %s/%s sem pontos com FAR >= 1e-4; curva omitida.",
+                    model,
+                    benchmark,
+                )
+                continue
             auc = record.roc.auc if np.isfinite(record.roc.auc) else record.auc
             (line,) = axis.plot(
                 fpr,
                 tpr,
                 color=model_color(model, model_index),
                 linewidth=1.8,
-                label=f"{display_model_name(model)} (AUC={auc:.4f})",
+                label=f"{display_model_name(model)} (AUC global={auc:.4f})",
             )
-            if index == 0:
+            if not legend_handles or display_model_name(model) not in legend_labels:
                 legend_handles.append(line)
                 legend_labels.append(display_model_name(model))
         axis.set_xscale("log")
@@ -530,25 +619,25 @@ def plot_roc_comparison(
         axis.set_xlabel("FAR")
         axis.set_ylabel("TAR")
         axis.set_title(display_benchmark_name(benchmark), fontsize=11)
-        handles, labels = axis.get_legend_handles_labels()
+        handles, _labels = axis.get_legend_handles_labels()
         if handles:
             axis.legend(loc="lower right", fontsize=8)
         axis.grid(True, which="both")
 
-    for unused in range(len(benchmarks), 5):
+    summary_index = len(benchmarks)
+    for unused in range(summary_index + 1, len(flat_axes)):
         flat_axes[unused].axis("off")
 
-    summary_axis = flat_axes[5]
+    summary_axis = flat_axes[summary_index]
     summary_axis.axis("off")
     if legend_handles:
         summary_axis.legend(
             legend_handles,
             legend_labels,
             loc="upper center",
-            title="Modelo",
             frameon=True,
         )
-    lines = ["AUC média"]
+    lines = ["AUC média (não ponderada)"]
     for model in models:
         aucs = [
             data[model][benchmark].auc
@@ -681,7 +770,10 @@ def load_efficiency_file(path: str | Path) -> list[EfficiencyRecord]:
     suffix = file_path.suffix.lower()
     rows: list[dict[str, object]]
     if suffix == ".json":
-        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"JSON inválido em {file_path}: {error}") from error
         if isinstance(payload, dict) and "models" in payload:
             payload = payload["models"]
         if isinstance(payload, dict):
@@ -784,7 +876,7 @@ def plot_quality_vs_efficiency(
     axis.set_xlabel(
         "Vazão (imagens/s)" if use_throughput else "Latência média (ms)"
     )
-    axis.set_ylabel("Acurácia média (%)")
+    axis.set_ylabel("Acurácia média (%)\n(média simples dos benchmarks)")
     axis.legend(loc="best")
     figure.tight_layout()
     return _save_figure(figure, Path(output_path), dpi)
@@ -850,10 +942,12 @@ def write_comparison_summary_md(
             record = data.get(model, {}).get(benchmark)
             if record is None:
                 continue
-            accuracy = (
-                f"{_format_pt(100.0 * record.accuracy_mean)} ± "
-                f"{_format_pt(100.0 * record.accuracy_std)}"
+            std_text = (
+                _format_pt(100.0 * record.accuracy_std)
+                if np.isfinite(record.accuracy_std)
+                else "—"
             )
+            accuracy = f"{_format_pt(100.0 * record.accuracy_mean)} ± {std_text}"
             lines.append(
                 "| "
                 + " | ".join(

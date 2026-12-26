@@ -208,12 +208,16 @@ python -m src.main plot-comparison --models arcface auraface --benchmarks lfw cf
 Saídas:
 
 - `accuracy_by_benchmark.png` — acurácia 10-fold (%) com barras de desvio
-- `roc_comparison.png` — ROC sobrepostas (FAR em escala log, 10⁻⁴ a 1)
+- `roc_comparison.png` — ROC sobrepostas (FAR em escala log, 10⁻⁴ a 1). Pontos com FAR=0 ficam de fora do recorte; a AUC da legenda é a global da curva completa. A grade cresce com o número de benchmarks e reserva o último painel para a legenda.
 - `tar_at_far_comparison.png` — TAR@FAR 10⁻³ e 10⁻⁴
 - `eer_comparison.png` — EER (%)
 - `comparison_summary.csv` e `comparison_summary.md` — tabela modelo × benchmark
 
-As figuras seguem o RICT Facens (NBR 6022): PNG 300 DPI, fundo branco, rótulos em português e **sem título interno** (número e título ficam no texto). `--efficiency-file` (CSV/JSON com latência ou vazão no mesmo hardware) gera também `quality_vs_efficiency.png`. Sem esse arquivo o gráfico de eficiência é omitido: o tempo de parede da verificação em CPU não entra como métrica oficial.
+As figuras comparativas seguem o RICT Facens (NBR 6022): PNG 300 DPI, fundo branco, rótulos em português e **sem título geral** (número e título ficam no texto). Rótulos de subpainel, como o nome do benchmark, permanecem. Os eixos de acurácia e TAR@FAR usam recorte para ler diferenças pequenas e trazem a marca `Eixo cortado`. Os `_roc.png` individuais em `results/verification/<modelo>/` continuam a 120 DPI.
+
+Os números versionados são reprodução local do protocolo InsightFace 10-fold com `--flip`, em CPU, a partir dos `.bin` de verificação (espelho comunitário ou pacote do Dataset Zoo). Não há medição de eficiência no mesmo hardware neste recorte. `TAR@FAR=10⁻³` é o ponto mais estável; `TAR@FAR=10⁻⁴` é indicativo, porque o limiar sai do quantil de cerca de 2.700 impostores por fold. A acurácia média do gráfico de eficiência, quando houver arquivo, é média simples dos benchmarks, sem ponderar por `n_pairs`. Licenças: `buffalo_l` e os `.bin` são de pesquisa não comercial; AuraFace-v1 é Apache-2.0.
+
+`--efficiency-file` (CSV/JSON com latência ou vazão no mesmo hardware) gera também `quality_vs_efficiency.png`. Sem esse arquivo o gráfico de eficiência é omitido: o tempo de parede da verificação em CPU não entra como métrica oficial.
 
 ### Para plugar AdaFace (ou outro modelo)
 

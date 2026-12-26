@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from src.main import parse_args, run
 from src.plots_comparison import (
     CORE_FIGURES,
+    _roc_for_log,
     discover_models,
     generate_comparison_charts,
     load_comparison_data,
@@ -257,3 +260,120 @@ def test_cli_plot_comparison(tmp_path: Path) -> None:
 def test_missing_results_dir_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Nenhum resultado"):
         generate_comparison_charts(tmp_path / "missing", tmp_path / "out", dpi=80)
+
+
+def test_roc_log_filter_does_not_shift_zero_fpr() -> None:
+    fpr = [0.0, 0.0, 5e-5, 1e-4, 1e-3, 1.0]
+    tpr = [0.0, 0.29, 0.30, 0.49, 0.70, 1.0]
+    plotted_fpr, plotted_tpr = _roc_for_log(fpr, tpr)
+    assert plotted_fpr.min() >= 1e-4
+    assert 0.0 not in set(plotted_fpr.tolist())
+    assert plotted_tpr[0] == pytest.approx(0.49)
+
+
+def test_dpi_300_png_properties_and_summary_metrics(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+    _write_model(results_dir, "auraface", accuracy=0.95)
+    generate_comparison_charts(results_dir, output_dir, dpi=300)
+
+    for name in CORE_FIGURES:
+        image = Image.open(output_dir / name)
+        dpi = image.info.get("dpi")
+        assert dpi is not None
+        assert dpi[0] == pytest.approx(300, abs=1)
+        rgb = image.convert("RGB")
+        assert rgb.getpixel((0, 0)) == (255, 255, 255)
+
+    models, benchmarks, data = load_comparison_data(results_dir)
+    with (output_dir / "comparison_summary.csv").open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == len(models) * len(benchmarks)
+    first = data["arcface"]["lfw"]
+    csv_row = next(row for row in rows if row["model"] == "arcface" and row["benchmark"] == "lfw")
+    assert float(csv_row["accuracy_mean"]) == pytest.approx(first.accuracy_mean)
+    assert float(csv_row["auc"]) == pytest.approx(first.auc)
+    md_text = (output_dir / "comparison_summary.md").read_text(encoding="utf-8")
+    assert "98,00 ± 1,00" in md_text
+
+
+def test_invalid_cli_inputs_and_dpi(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+
+    with pytest.raises(ValueError, match="Modelos sem resultados"):
+        generate_comparison_charts(results_dir, output_dir, models=["adaface"], dpi=80)
+    with pytest.raises(ValueError, match="Benchmarks sem resultados"):
+        generate_comparison_charts(results_dir, output_dir, benchmarks=["ijbc"], dpi=80)
+    with pytest.raises(ValueError, match="dpi deve ser >= 72"):
+        generate_comparison_charts(results_dir, output_dir, dpi=60)
+    with pytest.raises(ValueError, match="não encontrado"):
+        generate_comparison_charts(
+            results_dir,
+            output_dir,
+            efficiency_file=tmp_path / "missing.csv",
+            dpi=80,
+        )
+
+
+def test_efficiency_png_removed_when_file_omitted(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+    efficiency = tmp_path / "efficiency.csv"
+    efficiency.write_text("model,latency_ms\narcface,12.5\n", encoding="utf-8")
+    generate_comparison_charts(
+        results_dir, output_dir, efficiency_file=efficiency, dpi=80
+    )
+    assert (output_dir / "quality_vs_efficiency.png").is_file()
+    generate_comparison_charts(results_dir, output_dir, dpi=80)
+    assert not (output_dir / "quality_vs_efficiency.png").exists()
+
+
+def test_corrupt_json_and_missing_tar_raise(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    model_dir = _write_model(results_dir, "arcface", accuracy=0.98)
+    (model_dir / "lfw.json").write_text("{nao-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON inválido"):
+        generate_comparison_charts(results_dir, tmp_path / "figures", dpi=80)
+
+    results_dir = tmp_path / "verification_roc"
+    model_dir = _write_model(results_dir, "arcface", accuracy=0.98)
+    (model_dir / "lfw_roc.json").write_text("{nao-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON inválido"):
+        generate_comparison_charts(results_dir, tmp_path / "figures_roc", dpi=80)
+
+    results_dir = tmp_path / "verification_tar"
+    model_dir = _write_model(results_dir, "arcface", accuracy=0.98)
+    payload = json.loads((model_dir / "lfw.json").read_text(encoding="utf-8"))
+    payload.pop("tar_at_far")
+    (model_dir / "lfw.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="tar_at_far"):
+        generate_comparison_charts(results_dir, tmp_path / "figures_tar", dpi=80)
+
+
+def test_missing_accuracy_std_uses_dash_in_markdown(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    model_dir = _write_model(results_dir, "arcface", accuracy=0.98, benchmarks=("lfw",))
+    payload = json.loads((model_dir / "lfw.json").read_text(encoding="utf-8"))
+    payload.pop("accuracy_std")
+    (model_dir / "lfw.json").write_text(json.dumps(payload), encoding="utf-8")
+    generate_comparison_charts(results_dir, output_dir, dpi=80)
+    md_text = (output_dir / "comparison_summary.md").read_text(encoding="utf-8")
+    assert "± —" in md_text
+    assert "± 0,00" not in md_text
+
+
+def test_roc_grid_includes_sixth_benchmark(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    benchmarks = BENCHMARKS + ("extra_set",)
+    _write_model(results_dir, "arcface", accuracy=0.98, benchmarks=benchmarks)
+    payload = generate_comparison_charts(results_dir, output_dir, dpi=80)
+    assert payload["benchmarks"][-1] == "extra_set"
+    assert (output_dir / "roc_comparison.png").is_file()
+    md_text = (output_dir / "comparison_summary.md").read_text(encoding="utf-8")
+    assert "extra_set" in md_text
