@@ -53,6 +53,7 @@ results/evaluation_*.json
 
 # Verificação 1:1 entra no Git: JSON, CSV e PNG em
 # results/verification/<modelo>/ (uma pasta por extrator).
+# Figuras comparativas em results/figures/ também entram no Git.
 # Embeddings continuam de fora por *.npy / *.npz.
 # Os .bin ficam em data/verification/ (acima) e não são versionados.
 

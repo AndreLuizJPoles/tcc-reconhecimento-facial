@@ -196,6 +196,25 @@ Entram no Git: esses JSON, CSV e PNG. Continuam de fora: os `.bin` em `data/veri
 
 Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
 
+### Figuras comparativas
+
+Depois de gravar `results/verification/<modelo>/` (com `--roc` para as curvas), o comando `plot-comparison` lê todas as pastas de modelo e gera as figuras do artigo em `results/figures/`:
+
+```bash
+python -m src.main plot-comparison
+python -m src.main plot-comparison --models arcface auraface --benchmarks lfw cfp_fp agedb_30 calfw cplfw --dpi 300
+```
+
+Saídas:
+
+- `accuracy_by_benchmark.png` — acurácia 10-fold (%) com barras de desvio
+- `roc_comparison.png` — ROC sobrepostas (FAR em escala log, 10⁻⁴ a 1)
+- `tar_at_far_comparison.png` — TAR@FAR 10⁻³ e 10⁻⁴
+- `eer_comparison.png` — EER (%)
+- `comparison_summary.csv` e `comparison_summary.md` — tabela modelo × benchmark
+
+As figuras seguem o RICT Facens (NBR 6022): PNG 300 DPI, fundo branco, rótulos em português e **sem título interno** (número e título ficam no texto). `--efficiency-file` (CSV/JSON com latência ou vazão no mesmo hardware) gera também `quality_vs_efficiency.png`. Sem esse arquivo o gráfico de eficiência é omitido: o tempo de parede da verificação em CPU não entra como métrica oficial.
+
 ### Para plugar AdaFace (ou outro modelo)
 
 O `verify` não chama `extract`. O modelo novo precisa implementar `embed_aligned(images, *, flip=False, batch_size=32)`:
@@ -238,7 +257,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify. Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
+Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify, figuras comparativas (`plot-comparison`). Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
 
 `tests/fairness_audit/` traz os scripts de auditoria de fairness (ISO/IEC 19795-6 e 19795-10); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
 
@@ -253,7 +272,7 @@ Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuN
 - Os números do model zoo do `buffalo_l` usam `--flip`; sem a flag a acurácia costuma ficar um pouco abaixo
 - Threshold do `identify` manual continua podendo ser passado na mão; no `evaluate` ele vem da val
 - Qualidade depende da detecção/alinhamento de cada modelo (`buffalo_l` ou YuNet); elencar os dois no TCC separa o efeito do extrator
-- Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo
+- Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo. As figuras de `results/figures/` também entram no Git
 
 ## Referências
 

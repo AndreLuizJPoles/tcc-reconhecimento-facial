@@ -1,4 +1,4 @@
-"""CLI: enroll, identify, prepare-lfw, train-adapter, evaluate, verify."""
+"""CLI: enroll, identify, prepare-lfw, train-adapter, evaluate, verify, plot-comparison."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ DEFAULT_FIGURE_PATH = RESULTS_DIR / "identification.png"
 DEFAULT_SPLITS_PATH = LFW_ROOT / "splits.json"
 DEFAULT_METRICS_CSV = RESULTS_DIR / "metrics.csv"
 DEFAULT_VERIFICATION_RESULTS = RESULTS_DIR / "verification"
+DEFAULT_COMPARISON_FIGURES = RESULTS_DIR / "figures"
 
 
 def _add_model_adapter_args(parser: argparse.ArgumentParser) -> None:
@@ -331,6 +332,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--adapter",
         default="none",
         help="none = modelo puro; ou caminho para results/adapters/*.pt (só ArcFace).",
+    )
+
+    plot_parser = subparsers.add_parser(
+        "plot-comparison",
+        help="Gera figuras e tabelas comparativas da verificação 1:1.",
+    )
+    plot_parser.add_argument(
+        "--results-dir",
+        default=str(DEFAULT_VERIFICATION_RESULTS),
+        help="Pasta com results/verification/<modelo>/ (JSON e ROC).",
+    )
+    plot_parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_COMPARISON_FIGURES),
+        help="Pasta das figuras PNG e dos resumos CSV/MD.",
+    )
+    plot_parser.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help="Modelos a comparar. Padrão: todas as pastas em --results-dir.",
+    )
+    plot_parser.add_argument(
+        "--benchmarks",
+        nargs="+",
+        default=None,
+        help="Benchmarks: lfw cfp_fp agedb_30 calfw cplfw. Padrão: os encontrados.",
+    )
+    plot_parser.add_argument(
+        "--efficiency-file",
+        default=None,
+        help=(
+            "CSV ou JSON com latência/vazão no mesmo hardware. "
+            "Sem este arquivo, quality_vs_efficiency.png não é gerado."
+        ),
+    )
+    plot_parser.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Resolução das figuras PNG (padrão: 300).",
     )
 
     prepare_verification_parser = subparsers.add_parser(
@@ -995,6 +1037,35 @@ def run_verify(
     }
 
 
+def run_plot_comparison(argv: list[str] | None = None) -> dict:
+    args = parse_args(argv)
+    if args.command != "plot-comparison":
+        raise ValueError("Comando esperado: plot-comparison")
+
+    from src.plots_comparison import generate_comparison_charts
+
+    payload = generate_comparison_charts(
+        results_dir=args.results_dir,
+        output_dir=args.output_dir,
+        models=args.models,
+        benchmarks=args.benchmarks,
+        efficiency_file=args.efficiency_file,
+        dpi=args.dpi,
+    )
+    print(
+        "Comparação: "
+        + ", ".join(payload["models"])
+        + " | benchmarks: "
+        + ", ".join(payload["benchmarks"])
+    )
+    files = payload["files"]
+    if isinstance(files, dict):
+        for name, path in files.items():
+            print(f"{name}: {path}")
+    print(f"Saída: {payload['output_dir']}")
+    return payload
+
+
 def run(
     argv: list[str] | None = None,
     extractor: FaceEmbedder | None = None,
@@ -1016,6 +1087,8 @@ def run(
         return run_prepare_verification(argv)
     if args.command == "verify":
         return run_verify(argv, extractor=extractor)
+    if args.command == "plot-comparison":
+        return run_plot_comparison(argv)
     raise ValueError(f"Comando desconhecido: {args.command}")
 
 
