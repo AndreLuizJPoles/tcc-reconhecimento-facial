@@ -1,0 +1,58 @@
+{
+  "benchmark": "cfp_fp",
+  "model": "auraface",
+  "flip": true,
+  "device": "cpu (CPUExecutionProvider)",
+  "batch_size": 64,
+  "protocol": "10-fold (KFold shuffle=False): o limiar maximiza a acur\u00e1cia nos 9 folds e a acur\u00e1cia \u00e9 medida no fold restante; reporta-se m\u00e9dia e desvio-padr\u00e3o (populacional, como no InsightFace). Similaridade de cosseno em embeddings L2; par \u00e9 match se score >= limiar. TAR@FAR: limiar = quantil (1 - FAR) dos impostores de treino, TAR nos genu\u00ednos do fold de teste.",
+  "similarity": "cosine",
+  "n_pairs": 7000,
+  "n_genuine": 3500,
+  "n_impostor": 3500,
+  "n_folds": 10,
+  "accuracy_mean": 0.9468571428571428,
+  "accuracy_std": 0.01161982823295016,
+  "accuracy_percent": 94.68571428571428,
+  "accuracy_std_percent": 1.161982823295016,
+  "fold_accuracies": [
+    0.9485714285714286,
+    0.9428571428571428,
+    0.9442857142857143,
+    0.9314285714285714,
+    0.9242857142857143,
+    0.9628571428571429,
+    0.9614285714285714,
+    0.9485714285714286,
+    0.9471428571428572,
+    0.9571428571428572
+  ],
+  "fold_thresholds": [
+    0.19332616059244456,
+    0.19336124614918912,
+    0.18396000694371345,
+    0.19332616059244456,
+    0.18396000694371345,
+    0.19332616059244456,
+    0.19265925501082104,
+    0.19332616059244456,
+    0.18396000694371345,
+    0.19307875658539086
+  ],
+  "auc": 0.9691239183673469,
+  "eer": 0.06142857142857139,
+  "eer_threshold": 0.16685415239151044,
+  "tar_at_far": {
+    "1e-02": 0.8808571428571428,
+    "1e-03": 0.7702857142857142,
+    "1e-04": 0.6934285714285714
+  },
+  "far_at_target": {
+    "1e-02": 0.009999999999999998,
+    "1e-03": 0.001142857142857143,
+    "1e-04": 0.00028571428571428574
+  },
+  "best_threshold": 0.19332616059244456,
+  "best_threshold_mean": 0.19042839209463197,
+  "best_threshold_std": 0.004239234395967807,
+  "embed_seconds": 674.5896873350002
+}
