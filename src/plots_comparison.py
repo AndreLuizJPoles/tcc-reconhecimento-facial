@@ -4,6 +4,10 @@ Lê ``results/verification/<modelo>/*.json`` e ``*_roc.json`` de cada pasta
 de modelo e gera gráficos em PNG 300 DPI, sem título geral (o número e
 o título da figura ficam no texto do artigo). Rótulos de subpainel
 (nomes dos benchmarks) são mantidos.
+
+Rodadas em CPU e GPU ficam separadas: por padrão a saída vai para
+``results/figures/cpu/`` ou ``results/figures/gpu/`` conforme o provider
+efetivo registrado nos JSON, e os resumos CSV/MD declaram o dispositivo.
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ BENCHMARK_DISPLAY_NAMES: dict[str, str] = {
 }
 
 SUMMARY_CSV_FIELDS = [
+    "device",
     "model",
     "benchmark",
     "accuracy_mean",
@@ -113,6 +118,7 @@ class BenchmarkMetrics:
     tar_at_far_1e3: float
     tar_at_far_1e4: float
     roc: RocCurve | None
+    device: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,49 @@ def display_model_name(model: str) -> str:
 
 def display_benchmark_name(benchmark: str) -> str:
     return BENCHMARK_DISPLAY_NAMES.get(benchmark, benchmark)
+
+
+def normalize_device_label(label: str) -> str:
+    """Normaliza o rótulo de dispositivo usado na saída (CPU/GPU)."""
+    cleaned = str(label).strip().lower()
+    if cleaned == "gpu" or cleaned.startswith("cuda"):
+        return "GPU"
+    if cleaned == "cpu" or cleaned.startswith("cpu"):
+        return "CPU"
+    return str(label).strip() or "CPU"
+
+
+def infer_device_label(data: dict[str, dict[str, BenchmarkMetrics]]) -> str:
+    """Infere CPU/GPU a partir do provider efetivo gravado nos JSON.
+
+    Sem campo ``device`` (fixtures e rodadas antigas) assume CPU, mantendo
+    compatibilidade com os testes e com os resultados já publicados.
+    """
+    devices = {
+        record.device.strip().lower()
+        for per_benchmark in data.values()
+        for record in per_benchmark.values()
+        if record.device
+    }
+    if not devices:
+        return "CPU"
+    if all("cuda" in device for device in devices):
+        return "GPU"
+    if any("cuda" in device for device in devices):
+        return "MISTO"
+    return "CPU"
+
+
+def device_providers(data: dict[str, dict[str, BenchmarkMetrics]]) -> list[str]:
+    """Providers efetivos distintos registrados nos JSON da comparação."""
+    return sorted(
+        {
+            record.device.strip()
+            for per_benchmark in data.values()
+            for record in per_benchmark.values()
+            if record.device
+        }
+    )
 
 
 def model_color(model: str, index: int = 0) -> str:
@@ -278,6 +327,7 @@ def load_model_metrics(
                 tar_at_far_1e3=_tar_value(payload, "1e-03", source=source),
                 tar_at_far_1e4=_tar_value(payload, "1e-04", source=source),
                 roc=roc,
+                device=str(payload.get("device") or ""),
             )
         )
     return records
@@ -894,9 +944,12 @@ def write_comparison_summary_csv(
     benchmarks: Sequence[str],
     data: dict[str, dict[str, BenchmarkMetrics]],
     output_path: str | Path,
+    *,
+    device_label: str | None = None,
 ) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    label = normalize_device_label(device_label) if device_label else infer_device_label(data)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=SUMMARY_CSV_FIELDS)
         writer.writeheader()
@@ -907,6 +960,7 @@ def write_comparison_summary_csv(
                     continue
                 writer.writerow(
                     {
+                        "device": label,
                         "model": model,
                         "benchmark": benchmark,
                         "accuracy_mean": record.accuracy_mean,
@@ -930,10 +984,17 @@ def write_comparison_summary_md(
     benchmarks: Sequence[str],
     data: dict[str, dict[str, BenchmarkMetrics]],
     output_path: str | Path,
+    *,
+    device_label: str | None = None,
 ) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    label = normalize_device_label(device_label) if device_label else infer_device_label(data)
+    providers = device_providers(data)
+    provider_line = f" ({', '.join(providers)})" if providers else ""
     lines = [
+        f"**Dispositivo:** {label}{provider_line}",
+        "",
         "| Modelo | Benchmark | Acurácia (%) | AUC | EER (%) | TAR@FAR 1e-3 (%) | TAR@FAR 1e-4 (%) |",
         "|---|---|---:|---:|---:|---:|---:|",
     ]
@@ -969,12 +1030,13 @@ def write_comparison_summary_md(
 
 def generate_comparison_charts(
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
-    output_dir: str | Path = DEFAULT_OUTPUT_DIR,
+    output_dir: str | Path | None = None,
     *,
     models: Sequence[str] | None = None,
     benchmarks: Sequence[str] | None = None,
     efficiency_file: str | Path | None = None,
     dpi: int = DEFAULT_DPI,
+    device_label: str | None = None,
 ) -> dict[str, object]:
     if dpi < 72:
         raise ValueError("dpi deve ser >= 72.")
@@ -984,7 +1046,12 @@ def generate_comparison_charts(
         models=models,
         benchmarks=benchmarks,
     )
-    output = Path(output_dir)
+    label = (
+        normalize_device_label(device_label)
+        if device_label
+        else infer_device_label(data)
+    )
+    output = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR / label.lower()
     output.mkdir(parents=True, exist_ok=True)
 
     files = {
@@ -1030,6 +1097,7 @@ def generate_comparison_charts(
                 selected_benchmarks,
                 data,
                 output / "comparison_summary.csv",
+                device_label=label,
             )
         ),
         "comparison_summary_md": str(
@@ -1038,6 +1106,7 @@ def generate_comparison_charts(
                 selected_benchmarks,
                 data,
                 output / "comparison_summary.md",
+                device_label=label,
             )
         ),
     }
@@ -1064,6 +1133,7 @@ def generate_comparison_charts(
     return {
         "models": selected_models,
         "benchmarks": selected_benchmarks,
+        "device_label": label,
         "output_dir": str(output),
         "dpi": dpi,
         "files": files,

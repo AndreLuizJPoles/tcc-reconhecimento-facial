@@ -345,8 +345,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     plot_parser.add_argument(
         "--output-dir",
-        default=str(DEFAULT_COMPARISON_FIGURES),
-        help="Pasta das figuras PNG e dos resumos CSV/MD.",
+        default=None,
+        help=(
+            "Pasta das figuras PNG e dos resumos CSV/MD. "
+            "Padrão: results/figures/cpu ou results/figures/gpu, "
+            "conforme o dispositivo efetivo."
+        ),
+    )
+    plot_parser.add_argument(
+        "--device-label",
+        choices=("auto", "cpu", "gpu"),
+        default="auto",
+        help=(
+            "Rótulo de dispositivo gravado nos resumos e usado na pasta "
+            "padrão (auto detecta pelo provider efetivo nos JSON)."
+        ),
     )
     plot_parser.add_argument(
         "--models",
@@ -1051,9 +1064,10 @@ def run_plot_comparison(argv: list[str] | None = None) -> dict:
         benchmarks=args.benchmarks,
         efficiency_file=args.efficiency_file,
         dpi=args.dpi,
+        device_label=None if args.device_label == "auto" else args.device_label,
     )
     print(
-        "Comparação: "
+        "Comparação (" + str(payload["device_label"]) + "): "
         + ", ".join(payload["models"])
         + " | benchmarks: "
         + ", ".join(payload["benchmarks"])

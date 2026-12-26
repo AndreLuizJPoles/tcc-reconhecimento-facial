@@ -15,7 +15,9 @@ from src.plots_comparison import (
     _roc_for_log,
     discover_models,
     generate_comparison_charts,
+    infer_device_label,
     load_comparison_data,
+    normalize_device_label,
     order_models,
 )
 
@@ -377,3 +379,80 @@ def test_roc_grid_includes_sixth_benchmark(tmp_path: Path) -> None:
     assert (output_dir / "roc_comparison.png").is_file()
     md_text = (output_dir / "comparison_summary.md").read_text(encoding="utf-8")
     assert "extra_set" in md_text
+
+
+def test_device_label_normalization_and_inference(tmp_path: Path) -> None:
+    assert normalize_device_label("cpu") == "CPU"
+    assert normalize_device_label("cuda") == "GPU"
+    assert normalize_device_label("GPU") == "GPU"
+
+    results_dir = tmp_path / "verification"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+    _, _, data = load_comparison_data(results_dir)
+    assert infer_device_label(data) == "CPU"
+
+    for path in sorted(results_dir.rglob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["device"] = "cuda (CUDAExecutionProvider, CPUExecutionProvider)"
+        _write_json(path, payload)
+    _, _, data = load_comparison_data(results_dir)
+    assert infer_device_label(data) == "GPU"
+
+
+def test_default_output_separates_cpu_and_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    results_dir = tmp_path / "verification"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+
+    cpu_payload = generate_comparison_charts(results_dir, dpi=80)
+    assert cpu_payload["device_label"] == "CPU"
+    assert Path(cpu_payload["output_dir"]) == Path("results/figures/cpu")
+    _assert_core_outputs(tmp_path / "results/figures/cpu")
+    assert "device" in (tmp_path / "results/figures/cpu/comparison_summary.csv").read_text(
+        encoding="utf-8"
+    ).splitlines()[0]
+    assert "**Dispositivo:** CPU" in (
+        tmp_path / "results/figures/cpu/comparison_summary.md"
+    ).read_text(encoding="utf-8")
+
+    for path in sorted(results_dir.rglob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["device"] = "cuda (CUDAExecutionProvider, CPUExecutionProvider)"
+        _write_json(path, payload)
+    gpu_payload = generate_comparison_charts(results_dir, dpi=80)
+    assert gpu_payload["device_label"] == "GPU"
+    assert Path(gpu_payload["output_dir"]) == Path("results/figures/gpu")
+    _assert_core_outputs(tmp_path / "results/figures/gpu")
+    assert "**Dispositivo:** GPU" in (
+        tmp_path / "results/figures/gpu/comparison_summary.md"
+    ).read_text(encoding="utf-8")
+    assert (tmp_path / "results/figures/gpu/comparison_summary.csv").read_text(
+        encoding="utf-8"
+    ).splitlines()[1].startswith("GPU,")
+
+
+def test_cli_device_label(tmp_path: Path) -> None:
+    results_dir = tmp_path / "verification"
+    output_dir = tmp_path / "figures"
+    _write_model(results_dir, "arcface", accuracy=0.98)
+
+    args = parse_args(
+        ["plot-comparison", "--results-dir", str(results_dir), "--output-dir", str(output_dir), "--device-label", "gpu"]
+    )
+    assert args.device_label == "gpu"
+    payload = run(
+        [
+            "plot-comparison",
+            "--results-dir",
+            str(results_dir),
+            "--output-dir",
+            str(output_dir),
+            "--device-label",
+            "gpu",
+            "--dpi",
+            "80",
+        ]
+    )
+    assert payload["device_label"] == "GPU"
+    assert "**Dispositivo:** GPU" in (output_dir / "comparison_summary.md").read_text(encoding="utf-8")
+    assert (output_dir / "comparison_summary.csv").read_text(encoding="utf-8").splitlines()[1].startswith("GPU,")
