@@ -20,6 +20,11 @@ def compute_eer(genuine_scores: np.ndarray, impostor_scores: np.ndarray) -> Tupl
     scores = np.concatenate([genuine_scores, impostor_scores])
     labels = np.concatenate([np.ones_like(genuine_scores), np.zeros_like(impostor_scores)])
     fpr, tpr, thresholds = roc_curve(labels, scores)
+    #Scores todos iguais fazem o sklearn inserir limiar inf no inicio da curva;
+    # descarta limiares nao finitos para nao contaminar EER e relatorios CSV.
+    finite = np.isfinite(thresholds)
+    if not np.all(finite):
+        fpr, tpr, thresholds = fpr[finite], tpr[finite], thresholds[finite]
     fnr = 1 - tpr
     with np.errstate(divide='ignore', invalid='ignore'):
         eer_idx = np.nanargmin(np.abs(fnr - fpr))

@@ -23,13 +23,22 @@ results/*.jpeg
 *.npy
 *.npz
 
-# Imagens pessoais e dados locais
+# Imagens pessoais e dados locais (inclui saídas padrão do prepare-dataset)
 data/train/**
 data/validation/**
 data/test/**
 data/gallery/**
 data/lfw/**
 data/verification/**
+data/celeba/
+data/celeba_hq/
+data/vggface2/
+data/facescrub/
+data/generic/
+data/cfp_fp/
+data/agedb_30/
+data/calfw/
+data/cplfw/
 !data/train/.gitkeep
 !data/validation/.gitkeep
 !data/test/.gitkeep

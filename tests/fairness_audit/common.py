@@ -105,7 +105,7 @@ def extract_embeddings(extractor: Any, image_paths: list[Any], policy: str, load
             if policy == "skip":
                 stats["skipped_multi_face"] += 1
                 continue
-        detection = select_detection(dets, policy)
+        detection = dets[0] if len(dets) == 1 else select_detection(dets, policy)
         if detection is None:
             stats["no_face"] += 1
             continue
