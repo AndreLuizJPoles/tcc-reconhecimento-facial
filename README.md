@@ -196,6 +196,32 @@ Entram no Git: esses JSON, CSV e PNG. Continuam de fora: os `.bin` em `data/veri
 
 Acurácia no JSON é fração (0,9983 = 99,83%). O limiar é cosseno, não a distância L2 do código MXNet.
 
+### Figuras comparativas
+
+Depois de gravar `results/verification/<modelo>/` (com `--roc` para as curvas), o comando `plot-comparison` lê todas as pastas de modelo e gera as figuras do artigo. **CPU e GPU ficam separadas**: a saída padrão vai para `results/figures/cpu/` ou `results/figures/gpu/`, conforme o provider efetivo gravado nos JSON, e os resumos CSV/MD declaram o dispositivo. Rodadas de dispositivos diferentes nunca são misturadas no mesmo gráfico.
+
+```bash
+python -m src.main plot-comparison
+python -m src.main plot-comparison --results-dir results/verification --output-dir results/figures/cpu --device-label cpu --dpi 300
+python -m src.main plot-comparison --results-dir <pasta>/gpu_verification --output-dir results/figures/gpu --device-label gpu --dpi 300
+```
+
+Saídas em cada pasta `results/figures/<dispositivo>/`:
+
+- `accuracy_by_benchmark.png` — acurácia 10-fold (%) com barras de desvio
+- `roc_comparison.png` — ROC sobrepostas (FAR em escala log, 10⁻⁴ a 1). Pontos com FAR=0 ficam de fora do recorte; a AUC da legenda é a global da curva completa. A grade cresce com o número de benchmarks e reserva o último painel para a legenda.
+- `tar_at_far_comparison.png` — TAR@FAR 10⁻³ e 10⁻⁴
+- `eer_comparison.png` — EER (%)
+- `comparison_summary.csv` e `comparison_summary.md` — tabela modelo × benchmark, com `device` / `**Dispositivo:** CPU|GPU`
+
+As figuras comparativas seguem o RICT Facens (NBR 6022): PNG 300 DPI, fundo branco, rótulos em português e **sem título geral** (número e título ficam no texto). Rótulos de subpainel, como o nome do benchmark, permanecem. Os eixos de acurácia e TAR@FAR usam recorte para ler diferenças pequenas e trazem a marca `Eixo cortado`. Os `_roc.png` individuais em `results/verification/<modelo>/` continuam a 120 DPI.
+
+Os números versionados são reprodução local do protocolo InsightFace 10-fold com `--flip`, em CPU, a partir dos `.bin` de verificação (espelho comunitário ou pacote do Dataset Zoo). Não há medição de eficiência no mesmo hardware neste recorte. `TAR@FAR=10⁻³` é o ponto mais estável; `TAR@FAR=10⁻⁴` é indicativo, porque o limiar sai do quantil de cerca de 2.700 impostores por fold. A acurácia média do gráfico de eficiência, quando houver arquivo, é média simples dos benchmarks, sem ponderar por `n_pairs`. Licenças: `buffalo_l` e os `.bin` são de pesquisa não comercial; AuraFace-v1 é Apache-2.0.
+
+`--efficiency-file` (CSV/JSON com latência ou vazão no mesmo hardware) gera também `quality_vs_efficiency.png`. Sem esse arquivo o gráfico de eficiência é omitido: o tempo de parede da verificação em CPU não entra como métrica oficial.
+
+Os conjuntos versionados em `results/figures/cpu/` (PR 6, CPU) e `results/figures/gpu/` (reprodução independente em CUDA) concordam dentro do arredondamento float: Δacurácia máx. 0,0167 pp (CALFW), ΔAUC máx. 0,0000024, ΔEER e ΔTAR@FAR 0,00 pp. Detalhes e comandos de regeneração em `results/figures/README.md`.
+
 ### Para plugar AdaFace (ou outro modelo)
 
 O `verify` não chama `extract`. O modelo novo precisa implementar `embed_aligned(images, *, flip=False, batch_size=32)`:
@@ -238,7 +264,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify. Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
+Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify, figuras comparativas (`plot-comparison`). Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
 
 `tests/fairness_audit/` traz os scripts de auditoria de fairness (ISO/IEC 19795-6 e 19795-10); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
 
@@ -253,7 +279,7 @@ Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuN
 - Os números do model zoo do `buffalo_l` usam `--flip`; sem a flag a acurácia costuma ficar um pouco abaixo
 - Threshold do `identify` manual continua podendo ser passado na mão; no `evaluate` ele vem da val
 - Qualidade depende da detecção/alinhamento de cada modelo (`buffalo_l` ou YuNet); elencar os dois no TCC separa o efeito do extrator
-- Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo
+- Índice `results/gallery.npz`, embeddings e checkpoints do adaptador não devem ir para o GitHub. Os JSON, CSV e PNG de `results/verification/<modelo>/` entram no Git e são regravados a cada rodada daquele modelo. As figuras de `results/figures/` também entram no Git
 
 ## Referências
 

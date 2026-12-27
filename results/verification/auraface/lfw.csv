@@ -1,0 +1,2 @@
+benchmark,model,flip,device,n_pairs,n_folds,accuracy_mean,accuracy_std,auc,eer,eer_threshold,tar_at_far_1e-02,tar_at_far_1e-03,tar_at_far_1e-04,best_threshold,best_threshold_mean,best_threshold_std,embed_seconds
+lfw,auraface,True,cpu (CPUExecutionProvider),6000,10,0.9941666666666666,0.003961621441334899,0.9990463333333334,0.00666666666666671,0.23173984297360198,0.9936666666666666,0.9846666666666668,0.9733333333333333,0.2652225407128118,0.2630030508132421,0.00700671855138022,526.4922212699994
