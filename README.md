@@ -266,7 +266,7 @@ pytest
 
 Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify, figuras comparativas (`plot-comparison`). Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
 
-`tests/fairness_audit/` traz os scripts de auditoria de fairness (ISO/IEC 19795-6 e 19795-10); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
+`tests/fairness_audit/` traz os scripts de auditoria de fairness: **avaliações tecnológicas/cenário de pares e galerias estáticas** que reutilizam conceitos da ISO/IEC 19795-6:2012 e da ISO/IEC 19795-10:2024, **não conformes** a nenhuma das duas normas (ver não conformidade, IC 95%, FMR intra/inter, resolução ~3/n, proveniência do rótulo e "o que NÃO afirmar" em `tests/fairness_audit/README.MD`); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
 
 ## Limitações
 
