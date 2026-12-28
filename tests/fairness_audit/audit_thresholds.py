@@ -27,7 +27,12 @@ from tests.fairness_audit.common import (
     pair_group_mask,
     pair_groups,
 )
-from tests.fairness_audit.metrics import check_target_far, min_resolvable_far, within_group_impostor_mask
+from tests.fairness_audit.metrics import (
+    bootstrap_pairs_ci,
+    check_target_far,
+    min_resolvable_far,
+    within_group_impostor_mask,
+)
 from tests.fairness_audit.fairness_plots import plot_threshold_curves
 from tests.fairness_audit.data_loader import DemographicDataset
 
@@ -45,25 +50,29 @@ def find_threshold_for_far(impostor_scores: np.ndarray, target_far: float) -> fl
 
 
 def threshold_bootstrap_ci(
-    genuine_scores: np.ndarray,
-    impostor_scores: np.ndarray,
+    pairs_df: pd.DataFrame,
     target_far: float,
+    within: pd.Series,
     n_bootstrap: int = 500,
+    alpha: float = 0.05,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """IC do limiar por bootstrap estratificado (genuínos e impostores separados)."""
-    rng = np.random.default_rng(seed)
-    vals = []
-    for _ in range(n_bootstrap):
-        g = rng.choice(genuine_scores, size=len(genuine_scores), replace=True)
-        i = rng.choice(impostor_scores, size=len(impostor_scores), replace=True)
-        try:
-            vals.append(find_threshold_for_far(i, target_far))
-        except ValueError:
-            continue
-    if not vals:
-        return float("nan"), float("nan")
-    return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+    """IC do limiar reamostrando identidades do CSV (identity1/identity2)."""
+    def statistic(genuine: np.ndarray, impostor: np.ndarray) -> float:
+        # Somente impostores entram na calibracao do limiar; genuine e ignorado
+        # mas exigido pela assinatura de bootstrap_pairs_ci.
+        if impostor.size == 0:
+            raise ValueError("sem impostores intra-grupo na amostra")
+        return find_threshold_for_far(impostor, target_far)
+
+    return bootstrap_pairs_ci(
+        pairs_df,
+        statistic,
+        n_bootstrap=n_bootstrap,
+        alpha=alpha,
+        seed=seed,
+        impostor_mask=within.loc[pairs_df.index],
+    )
 
 
 def package_versions() -> str:
@@ -142,7 +151,7 @@ def main():
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     prefix = out.name
-    pairs_df[["group1", "group2", "label", "similarity"]].to_csv(
+    pairs_df[["group1", "group2", "identity1", "identity2", "label", "similarity"]].to_csv(
         out.parent / f"{prefix}_scores.csv", index=False
     )
 
@@ -157,7 +166,7 @@ def main():
         frr = float(np.mean(genuine < t))
         far_real = float(np.mean(impostor >= t))
         low, high = threshold_bootstrap_ci(
-            genuine, impostor, args.target_far, n_bootstrap=args.n_bootstrap, seed=args.seed
+            subset, args.target_far, within, n_bootstrap=args.n_bootstrap, seed=args.seed
         )
         thresholds[group] = {
             "group": group,

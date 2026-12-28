@@ -31,7 +31,7 @@ from tests.fairness_audit.common import (
 )
 from tests.fairness_audit.metrics import (
     within_group_impostor_mask,
-    bootstrap_metric_ci,
+    bootstrap_pairs_ci,
     compute_eer,
     det_curve,
     fairness_disparity,
@@ -51,6 +51,56 @@ from tests.fairness_audit.fairness_plots import (
     plot_threshold_curves,
 )
 from tests.fairness_audit.data_loader import DemographicDataset
+
+
+def subject_pool_ci(
+    pairs_df: pd.DataFrame,
+    statistic_func,
+    n_bootstrap: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """IC reamostrando identidades do CSV dentro de um pool homogeneo de pares.
+
+    Usado quando a métrica envolve apenas impostores (FMR_intra) ou apenas
+    genuínos (FNMR_intra): ``bootstrap_pairs_ci`` exige ambos os tipos na mesma
+    amostra e misturá-los seria estatisticamente incorreto (B1). Aqui as
+    identidades amostradas vêm exclusivamente de ``identity1``/``identity2`` do
+    CSV, nunca de prefixo de nome de arquivo nem de scores soltos (A2/B3).
+    """
+    required = {"identity1", "identity2", "similarity"}
+    if not required.issubset(set(pairs_df.columns)):
+        raise ValueError(f"pairs_df deve conter colunas: {sorted(required)}")
+    df = pairs_df.copy()
+    df["identity1"] = df["identity1"].astype(str)
+    df["identity2"] = df["identity2"].astype(str)
+    df["similarity"] = pd.to_numeric(df["similarity"], errors="coerce")
+    df = df[np.isfinite(df["similarity"])]
+    identities = np.array(sorted(set(df["identity1"]) | set(df["identity2"])))
+    if identities.size < 2 or df.empty:
+        return float("nan"), float("nan")
+    id1 = df["identity1"].to_numpy()
+    id2 = df["identity2"].to_numpy()
+    scores = df["similarity"].to_numpy(dtype=float)
+    rng = np.random.default_rng(seed)
+    stats = []
+    for _ in range(n_bootstrap):
+        sampled = set(identities[rng.integers(0, identities.size, size=identities.size)])
+        keep = np.array([a in sampled or b in sampled for a, b in zip(id1, id2)], dtype=bool)
+        if not keep.any():
+            continue
+        try:
+            value = float(statistic_func(scores[keep]))
+        except (ValueError, ZeroDivisionError, RuntimeWarning):
+            continue
+        if np.isfinite(value):
+            stats.append(value)
+    if len(stats) < 2:
+        return float("nan"), float("nan")
+    return (
+        float(np.percentile(stats, 100 * alpha / 2)),
+        float(np.percentile(stats, 100 * (1 - alpha / 2))),
+    )
 
 
 def extra_demographic_columns(pairs_df: pd.DataFrame, requested: str | None) -> list[str]:
@@ -161,7 +211,7 @@ def main():
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     prefix = out.name
-    scores_cols = ["group1", "group2", "label", "similarity"]
+    scores_cols = ["group1", "group2", "identity1", "identity2", "label", "similarity"]
     if extra_cols:
         for col in extra_cols:
             scores_cols += [col + "1", col + "2"]
@@ -181,9 +231,12 @@ def main():
     shift_rows = []
 
     for group in groups:
-        subset = pairs_df[pair_group_mask(pairs_df, group)]
-        g = subset[subset["label"] == 1]["similarity"].to_numpy()
-        i = subset[subset["label"] == 0]["similarity"].to_numpy()
+        # B4: cada par entra uma unica vez, apenas com impostores intra-grupo,
+        # coerente com FMR_intra, DET, distribuicoes e medidas de equidade.
+        same_group = (pairs_df["group1"].astype(str) == group) & (pairs_df["group2"].astype(str) == group)
+        subset = pairs_df[same_group].copy()
+        g = subset[subset["label"] == 1]["similarity"].to_numpy(dtype=float)
+        i = subset[(subset["label"] == 0) & within_mask.loc[subset.index]]["similarity"].to_numpy(dtype=float)
         if len(g) == 0 or len(i) == 0:
             continue
         diag = fmr_df[(fmr_df["group1"] == group) & (fmr_df["group2"] == group)]
@@ -200,9 +253,6 @@ def main():
         fnmr_low = float(fnmr_row["ci_low"].iloc[0]) if len(fnmr_row) else float("nan")
         fnmr_high = float(fnmr_row["ci_high"].iloc[0]) if len(fnmr_row) else float("nan")
         eer_g, eer_thr_g = compute_eer(g, i)
-        # FAR/FRR legados (incluem intra+inter) mantidos apenas para referência
-        far_all = float(np.mean(i >= threshold))
-        frr_all = float(np.mean(g < threshold))
 
         metrics[group] = {
             "FMR_intra": fmr_intra,
@@ -212,18 +262,23 @@ def main():
             "FNMR_intra": fnmr_intra,
             "FNMR_intra_ci_low": fnmr_low,
             "FNMR_intra_ci_high": fnmr_high,
-            "FAR_all_intra_plus_inter": far_all,
-            "FRR_all_intra_plus_inter": frr_all,
             "EER": eer_g,
             "eer_threshold": eer_thr_g,
             "n_genuine": len(g),
-            "n_impostor_intra": int(((subset["label"] == 0) & (within_mask.loc[subset.index])).sum()),
-            "n_impostor_total": len(i),
+            "n_impostor_intra": len(i),
+            "n_impostor_inter_ref": fmr_inter_imp,
         }
+        eer_low, eer_high = bootstrap_pairs_ci(
+            subset,
+            lambda gg, ii: compute_eer(gg, ii)[0],
+            n_bootstrap=args.n_bootstrap,
+            alpha=0.05,
+            seed=args.bootstrap_seed,
+        )
         for name, point, low, high, n in [
-            ("FMR_intra", fmr_intra, fmr_intra_low, fmr_intra_high, metrics[group]["n_impostor_intra"]),
+            ("FMR_intra", fmr_intra, fmr_intra_low, fmr_intra_high, len(i)),
             ("FNMR_intra", fnmr_intra, fnmr_low, fnmr_high, len(g)),
-            ("EER", eer_g, float("nan"), float("nan"), len(pairs_df[pair_group_mask(pairs_df, group)])),
+            ("EER_intra", eer_g, eer_low, eer_high, len(subset)),
         ]:
             ci_rows.append({
                 "metric": name, "group": group, "point": point,
@@ -240,42 +295,34 @@ def main():
         print("Sem métricas válidas.")
         return
 
-    # Wilson para proporções por grupo quando aplicável, e bootstrap por sujeito
+    # Wilson por grupo (intra-grupo) e bootstrap por identidade do CSV (A2).
+    # B1: FMR_intra e FNMR_intra sao reamostrados SEPARADAMENTE, cada um sobre
+    # sua propria poppede pares, nunca em pool misto de genuinos+impostores.
     for group, m in metrics.items():
-        subset = pairs_df[pair_group_mask(pairs_df, group)]
-        g = subset[subset["label"] == 1]["similarity"].to_numpy()
+        same_group = (pairs_df["group1"].astype(str) == group) & (pairs_df["group2"].astype(str) == group)
+        g = pairs_df[same_group & (pairs_df["label"] == 1)]["similarity"].to_numpy()
         wi_low, wi_high = wilson_interval(int(np.sum(g < threshold)), len(g), alpha=0.05)
         ci_rows.append({
             "metric": "FNMR_wilson", "group": group,
             "point": m["FNMR_intra"], "ci_low": wi_low, "ci_high": wi_high,
             "n": len(g), "seed": args.bootstrap_seed,
         })
-    # IC bootstrap por sujeito/identidade via scores_by_subject (DEV1)
-    def identity_key(path: str) -> str:
-        name = Path(str(path)).stem
-        for sep in ("_", "-", "."):
-            if sep in name:
-                return name.rsplit(sep, 1)[0]
-        return name
 
-    by_subject: dict[str, list[float]] = {}
-    for _, r in pairs_df.iterrows():
-        key = identity_key(r["path1"])
-        by_subject.setdefault(key, []).append(float(r["similarity"]))
-    scores_by_subject = {k: np.asarray(v, dtype=float) for k, v in by_subject.items()}
-    for name, func in [
-        ("FMR_intra_global", lambda pooled: float(np.mean(pooled >= threshold))),
-        ("FNMR_intra_global", lambda pooled: float(np.mean(pooled < threshold))),
-    ]:
-        try:
-            low, high = bootstrap_metric_ci(
-                scores_by_subject, func, n_bootstrap=args.n_bootstrap, alpha=0.05, seed=args.bootstrap_seed
-            )
-        except (TypeError, ValueError):
-            low, high = float("nan"), float("nan")
+    impostor_intra = pairs_df[within_mask]
+    genuine_all = pairs_df[pairs_df["label"] == 1]
+    global_specs = [
+        ("FMR_intra_global", impostor_intra, lambda arr: float(np.mean(arr >= threshold))),
+        ("FNMR_intra_global", genuine_all, lambda arr: float(np.mean(arr < threshold))),
+    ]
+    for name, frame, func in global_specs:
+        scores = frame["similarity"].to_numpy(dtype=float)
+        point = float(func(scores)) if scores.size else float("nan")
+        low, high = subject_pool_ci(
+            frame, func, n_bootstrap=args.n_bootstrap, alpha=0.05, seed=args.bootstrap_seed
+        )
         ci_rows.append({
-            "metric": name, "group": "global", "point": float("nan"),
-            "ci_low": low, "ci_high": high, "n": len(pairs_df), "seed": args.bootstrap_seed,
+            "metric": name, "group": "global", "point": point,
+            "ci_low": low, "ci_high": high, "n": len(frame), "seed": args.bootstrap_seed,
         })
     df_ci = pd.DataFrame(ci_rows)
     df_ci.to_csv(out.parent / f"{prefix}_ci.csv", index=False)
@@ -342,17 +389,36 @@ def main():
     df_disp.to_csv(out.parent / f"{prefix}_disparities.csv", index=False)
 
     # Equitabilidade >2 grupos: Gini, MXOG e média geométrica (sem zeros/inf)
-    for label, values in [("FMR_intra", fmr_by_group), ("FNMR_intra", fnmr_by_group_vals)]:
-        arr = np.array(list(values.values()), dtype=float)
-        mx = mxog(arr, zero_policy="next_detectable")
+    # MXOG recebe (taxa, n) por grupo para que zero seja substituido pelo menor
+    # valor sustentavel pela amostra (IC de Wilson para 1 erro em n), nunca por
+    # uma taxa arbitraria de outro grupo.
+    eq_notes = []
+    for label, values, n_key in [
+        ("FMR_intra", fmr_by_group, "n_impostor_intra"),
+        ("FNMR_intra", fnmr_by_group_vals, "n_genuine"),
+    ]:
+        arr = np.array([values[g] for g in values], dtype=float)
+        rated = [(values[g], metrics[g][n_key]) for g in values]
+        mx = mxog(rated, zero_policy="next_detectable")
+        not_estimable = not np.isfinite(mx["mxog"]) or not bool(mx.get("estimavel", True))
+        reason = str(mx.get("reason", "") or "")
+        note = (
+            f"MXOG nao estimavel: {reason}" if reason
+            else ("MXOG nao estimavel: valor NaN (nao omitido)" if not_estimable else "")
+        )
+        eq_notes.append(f"{label}: {note}" if note else "")
         df_eq = pd.DataFrame([{
             "metric": label,
             "gini": gini(arr),
             "mxog": mx["mxog"],
             "geometric_mean": mx["geometric_mean"],
             "zero_policy": mx["zero_policy"],
+            "zero_replacement": mx["zero_replacement"],
             "n_zeros": mx["n_zeros"],
             "n_groups": len(arr),
+            "estimavel": not not_estimable,
+            "reason": reason,
+            "note": note,
         }])
         df_eq.to_csv(out.parent / f"{prefix}_{label}_equitability.csv", index=False)
         if label == "FMR_intra":
@@ -367,6 +433,10 @@ def main():
         f.write("impostor_group_rule: diagonal=FMR intra-grupo; fora da diagonal=FMR inter-grupo (correcao RC9)\n")
         f.write("disparity_rule: max-min e max/min sem inf; razao nao estimavel quando min=0\n")
         f.write(f"FMR intra disparity: {far_disp}\nFNMR intra disparity: {frr_disp}\nEER disparity: {eer_disp}\n")
+        f.write("mxog_rule: recebe (taxa, n) por grupo; zero substituido por menor valor sustentavel pela amostra\n")
+        for note in eq_notes:
+            if note:
+                f.write(f"equitability_note: {note}\n")
 
     # 5 gráficos P0
     plot_det_by_group(
@@ -378,56 +448,69 @@ def main():
     )
     scores_long = []
     for group in groups:
-        sub = pairs_df[pair_group_mask(pairs_df, group)]
-        for label in (1, 0):
-            vals = sub[sub["label"] == label]["similarity"].to_numpy()
-            for v in vals:
+        same_group = (pairs_df["group1"].astype(str) == group) & (pairs_df["group2"].astype(str) == group)
+        sub = pairs_df[same_group & within_mask.loc[pairs_df.index]]
+        genuine_sub = pairs_df[same_group & (pairs_df["label"] == 1)]
+        for label, frame in [(1, genuine_sub), (0, sub)]:
+            for v in frame["similarity"].to_numpy():
                 scores_long.append({"group": group, "label": label, "similarity": float(v)})
     plot_score_distributions(
         pd.DataFrame(scores_long),
         threshold,
         out.parent / f"{prefix}_score_distributions.png",
-        title=f"Distribuicao de scores - limiar {threshold:.4f}",
+        title=f"Distribuicao de scores intra-grupo - limiar {threshold:.4f}",
     )
-    forest_rows = []
+    # B1/B6: apenas linhas com ponto observado finito e IC finito; sem inventar
+    # ponto como media do IC. Inclui taxas e disparidades (diferencas e razoes);
+    # plot_forest_ci separa os paineis por escala e ponto neutro (0 / 1).
+    forest_rate_rows = []
     for _, r in df_ci.iterrows():
-        if np.isfinite(r["ci_low"]) and np.isfinite(r["ci_high"]):
-            forest_rows.append({
-                "metric": f"{r['metric']}",
+        if (
+            np.isfinite(r["point"])
+            and np.isfinite(r["ci_low"])
+            and np.isfinite(r["ci_high"])
+        ):
+            forest_rate_rows.append({
+                "metric": str(r["metric"]),
                 "group": r["group"],
-                "point": r["point"] if np.isfinite(r["point"]) else (r["ci_low"] + r["ci_high"]) / 2,
-                "ci_low": r["ci_low"], "ci_high": r["ci_high"],
+                "point": float(r["point"]),
+                "ci_low": float(r["ci_low"]),
+                "ci_high": float(r["ci_high"]),
                 "n": r["n"],
             })
     for _, r in df_disp.iterrows():
-        if np.isfinite(r["diff_ci_low"]) and np.isfinite(r["diff_ci_high"]):
-            forest_rows.append({
-                "metric": f"{r['metric']}_diff", "group": "max-min",
-                "point": r["fp_diff" if r["metric"] == "FP" else "fn_diff"],
-                "ci_low": r["diff_ci_low"], "ci_high": r["diff_ci_high"], "n": "",
-            })
-        if np.isfinite(r["ratio_ci_low"]) and np.isfinite(r["ratio_ci_high"]):
-            forest_rows.append({
-                "metric": f"{r['metric']}_ratio", "group": "max/min",
-                "point": r["fp_ratio" if r["metric"] == "FP" else "fn_ratio"],
-                "ci_low": r["ratio_ci_low"], "ci_high": r["ratio_ci_high"], "n": "",
-            })
+        tag = str(r["metric"])
+        for suffix, point_col, low_col, high_col, group_label in [
+            ("diff", "fp_diff" if tag == "FP" else "fn_diff", "diff_ci_low", "diff_ci_high", "max-min"),
+            ("ratio", "fp_ratio" if tag == "FP" else "fn_ratio", "ratio_ci_low", "ratio_ci_high", "max/min"),
+        ]:
+            point, low, high = r[point_col], r[low_col], r[high_col]
+            if all(np.isfinite(v) for v in (point, low, high)):
+                forest_rate_rows.append({
+                    "metric": f"{tag}_{suffix}",
+                    "group": group_label,
+                    "point": float(point),
+                    "ci_low": float(low),
+                    "ci_high": float(high),
+                    "n": int(sum(metrics[g]["n_genuine" if tag == "FN" else "n_impostor_intra"] for g in metrics)),
+                })
     plot_forest_ci(
-        pd.DataFrame(forest_rows),
+        pd.DataFrame(forest_rate_rows),
         out.parent / f"{prefix}_forest_ci.png",
-        title="Intervalos de confianca 95% (bootstrap / Wilson)",
+        title="Taxas e disparidades com IC 95% (bootstrap por identidade / Wilson)",
     )
     plot_fmr_confusion_heatmap(
         fmr_df,
         out.parent / f"{prefix}_confusion_heatmap.png",
         title=f"FMR group1 x group2 (limiar {threshold:.4f})",
     )
+    intra_only = pairs_df[within_mask.loc[pairs_df.index]]
     plot_threshold_curves(
-        pairs_df[["group1", "group2", "label", "similarity"]],
+        intra_only[["group1", "group2", "label", "similarity"]],
         args.target_far,
         n_imp_global,
         out.parent / f"{prefix}_threshold_curves.png",
-        title=f"FAR/FRR vs limiar (alvo {args.target_far:g})",
+        title=f"FAR/FRR intra-grupo vs limiar (alvo {args.target_far:g})",
     )
 
     with open(out.parent / f"{prefix}_run_info.txt", "w", encoding="utf-8") as f:
@@ -441,7 +524,13 @@ def main():
         f.write(f"n_pares: {len(pairs_df)}\nn_impostores_intra_grupo: {n_imp_global}\n")
         f.write(f"min_resolvable_far: {min_far}\nupper_95_bound_at_zero: {min_far}\n")
         f.write("impostor_group_rule: diagonal=FMR intra-grupo (equidade); fora diagonal=FMR inter-grupo\n")
+        f.write("plot_scope: DET, distribuicao de scores, deslocamento e curva de limiar usam APENAS impostores intra-grupo; inter-grupo fica na matriz/heatmap\n")
+        f.write("bootstrap_rule: reamostragem por identity1/identity2 do CSV (bootstrap_pairs_ci); FMR_intra e FNMR_intra separados\n")
         f.write("nota_demografia: nao inferir demografia da face (19795-10 5.2.1); differential performance != discriminacao\n")
+        f.write("mxog_rule: (taxa, n) por grupo; zero -> menor valor sustentavel pela amostra; nao estimavel fica NaN e e anotado\n")
+        for note in eq_notes:
+            if note:
+                f.write(f"equitability_note: {note}\n")
         f.write(f"versoes: {package_versions()}\n")
     print(f"Relatório salvo em {out.parent / (prefix + '_*')}")
 

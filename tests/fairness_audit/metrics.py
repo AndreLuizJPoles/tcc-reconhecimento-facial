@@ -130,6 +130,81 @@ def bootstrap_metric_ci(
     )
 
 
+def bootstrap_pairs_ci(
+    pairs_df: pd.DataFrame,
+    statistic_func: Callable[[np.ndarray, np.ndarray], float],
+    n_bootstrap: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+    impostor_mask: pd.Series | np.ndarray | None = None,
+) -> Tuple[float, float]:
+    """IC por reamostragem de identidades do CSV, com reposicao (A2/B3/B5).
+
+    ``pairs_df`` deve ter ``identity1``, ``identity2``, ``label`` e
+    ``similarity``. Cada replicacao sorteia identidades com reposicao e inclui
+    cada par uma unica vez quando ``identity1`` ou ``identity2`` pertence ao
+    conjunto amostrado; aplica ``statistic_func(genuine_scores,
+    impostor_scores)``. ``impostor_mask`` (alinhada a ``pairs_df.index``)
+    restringe APENAS os impostores, mantendo genuinos de todos os pares
+    amostrados. O ponto observado e calculado pelo chamador sobre todos os
+    pares, nunca como media do IC. Devolve NaN se amostra insuficiente.
+    """
+    required = {"identity1", "identity2", "label", "similarity"}
+    if not required.issubset(set(pairs_df.columns)):
+        raise ValueError(f"pairs_df deve conter colunas: {sorted(required)}")
+    if n_bootstrap < 1:
+        raise ValueError("n_bootstrap deve ser >= 1")
+    df = pairs_df.copy()
+    mask: np.ndarray | None = None
+    if impostor_mask is not None:
+        if isinstance(impostor_mask, pd.Series):
+            mask = impostor_mask.reindex(df.index).fillna(False).to_numpy(dtype=bool)
+        else:
+            arr = np.asarray(impostor_mask, dtype=bool)
+            if arr.shape[0] != df.shape[0]:
+                raise ValueError("impostor_mask deve ter o mesmo tamanho de pairs_df")
+            mask = arr
+    for col in ("identity1", "identity2"):
+        df[col] = df[col].astype(str)
+    df["similarity"] = pd.to_numeric(df["similarity"], errors="coerce")
+    df = df[np.isfinite(df["similarity"])]
+    if mask is not None:
+        mask = mask[np.isfinite(pairs_df["similarity"]).to_numpy(dtype=bool)]
+    identities = np.array(sorted(set(df["identity1"]) | set(df["identity2"])))
+    if identities.size < 2:
+        return float("nan"), float("nan")
+    id1 = df["identity1"].to_numpy()
+    id2 = df["identity2"].to_numpy()
+    labels = df["label"].to_numpy()
+    scores = df["similarity"].to_numpy(dtype=float)
+    rng = np.random.default_rng(seed)
+    stats = []
+    for _ in range(n_bootstrap):
+        sampled = set(identities[rng.integers(0, identities.size, size=identities.size)])
+        keep = np.array([a in sampled or b in sampled for a, b in zip(id1, id2)], dtype=bool)
+        if not keep.any():
+            continue
+        genuine = scores[keep & (labels == 1)]
+        imp_keep = keep & (labels == 0)
+        if mask is not None:
+            imp_keep = imp_keep & mask
+        impostor = scores[imp_keep]
+        if genuine.size == 0 or impostor.size == 0:
+            continue
+        try:
+            value = float(statistic_func(genuine, impostor))
+        except (ValueError, ZeroDivisionError, RuntimeWarning):
+            continue
+        if np.isfinite(value):
+            stats.append(value)
+    if len(stats) < 2:
+        return float("nan"), float("nan")
+    return (
+        float(np.percentile(stats, 100 * alpha / 2)),
+        float(np.percentile(stats, 100 * (1 - alpha / 2))),
+    )
+
+
 def wilson_interval(successes: int, total: int, alpha: float = 0.05) -> Tuple[float, float]:
     """IC de Wilson para proporcao; util quando n pequeno ou k = 0 (A4, A8)."""
     if total <= 0:
@@ -317,10 +392,11 @@ def gini(values: Iterable[float]) -> float:
 def mxog(values: Iterable[float], zero_policy: str = "next_detectable") -> Dict[str, Any]:
     """Maior taxa / media geometrica, sem epsilon arbitrario para zero (A5).
 
-    ``zero_policy='next_detectable'`` substitui cada 0 pelo menor valor
-    estritamente positivo sustentavel pela amostra (menor taxa observada > 0
-    ou limite inferior do IC de Wilson quando n e conhecido via tuplas
-    ``(rate, n)``). ``zero_policy='drop'`` remove zeros e declara a politica.
+    ``zero_policy='next_detectable'`` usa ``(rate, n)`` por grupo: substitui
+    cada 0 por ``wilson_interval(1, n)[0]``, o menor valor estatisticamente
+    sustentavel daquele grupo. Sem ``n`` do grupo, nao existe substituto
+    defensavel e o retorno e NaN com ``estimavel=False`` e ``reason``.
+    ``zero_policy='drop'`` remove zeros e declara a politica.
     """
     if zero_policy not in ("next_detectable", "drop"):
         raise ValueError("zero_policy deve ser 'next_detectable' ou 'drop'")
@@ -334,38 +410,45 @@ def mxog(values: Iterable[float], zero_policy: str = "next_detectable") -> Dict[
     pairs = [(r, n) for r, n in pairs if np.isfinite(r) and r >= 0]
     if not pairs:
         return {"mxog": float("nan"), "geometric_mean": float("nan"),
-                "zero_policy": zero_policy, "zero_replacement": None, "n_zeros": 0}
+                "zero_policy": zero_policy, "zero_replacement": None,
+                "n_zeros": 0, "estimavel": False,
+                "reason": "sem taxas validas para calcular MXOG"}
     rates = np.array([r for r, _ in pairs], dtype=float)
     n_zeros = int(np.sum(rates == 0))
     replacement: float | None = None
+    reason = ""
     if n_zeros:
         if zero_policy == "drop":
             used = rates[rates > 0]
             if used.size == 0:
                 return {"mxog": float("nan"), "geometric_mean": float("nan"),
                         "zero_policy": zero_policy, "zero_replacement": None,
-                        "n_zeros": n_zeros}
+                        "n_zeros": n_zeros, "estimavel": False,
+                        "reason": "todos os grupos com taxa zero foram removidos"}
+            reason = "zeros removidos por zero_policy=drop"
         else:
-            candidates = []
-            for r, n in pairs:
-                if r > 0:
-                    candidates.append(r)
-                elif n is not None and n > 0:
-                    # Menor valor estatisticamente sustentavel: 1 erro em n tentativas
-                    # tem limite inferior de Wilson (conservador, nao epsilon fixo).
-                    candidates.append(wilson_interval(1, n)[0])
-            if not candidates:
+            if not all(n is not None and n > 0 for r, n in pairs if r == 0):
                 return {"mxog": float("nan"), "geometric_mean": float("nan"),
                         "zero_policy": zero_policy, "zero_replacement": None,
-                        "n_zeros": n_zeros}
-            replacement = float(min(candidates))
-            used = np.where(rates == 0, replacement, rates)
+                        "n_zeros": n_zeros, "estimavel": False,
+                        "reason": "zero sem n: limite inferior nao sustentavel"}
+            replacement = float(min(wilson_interval(1, int(n))[0]
+                                    for r, n in pairs if r == 0))
+            used = np.array([
+                replacement if r == 0 else r for r, n in pairs
+            ], dtype=float)
     else:
         used = rates
+    if np.any(used <= 0):
+        return {"mxog": float("nan"), "geometric_mean": float("nan"),
+                "zero_policy": zero_policy, "zero_replacement": replacement,
+                "n_zeros": n_zeros, "estimavel": False,
+                "reason": "limite inferior de Wilson nao sustentavel (n pequeno)"}
     geom = float(np.exp(np.mean(np.log(used))))
-    mxog_val = float(np.max(used) / geom) if geom > 0 else float("nan")
+    mxog_val = float(np.max(used) / geom)
     return {"mxog": mxog_val, "geometric_mean": geom, "zero_policy": zero_policy,
-            "zero_replacement": replacement, "n_zeros": n_zeros}
+            "zero_replacement": replacement, "n_zeros": n_zeros,
+            "estimavel": not bool(reason), "reason": reason}
 
 
 def min_resolvable_far(n_impostors: int, alpha: float = 0.05) -> float:
@@ -482,27 +565,58 @@ def score_shift_summary(mated_scores: Iterable[float], nonmated_scores: Iterable
 def det_curve(
     genuine_scores: Iterable[float],
     impostor_scores: Iterable[float],
-    clip: float = 1e-5,
+    clip: float | None = None,
 ) -> Dict[str, Any]:
-    """Curva DET (FAR x FNR) com regra de clipping declarada para 0/1."""
-    if not 0 < clip < 0.5:
-        raise ValueError("clip deve estar em (0, 0.5)")
+    """Curva DET (FAR x FNR) com clipping derivado de n ou explicito (Q1/Q3).
+
+    Sem ``clip`` explicito, usa ``lower = 1/(2*n_impostor)`` para FAR e
+    ``upper = 1 - 1/(2*n_genuine)`` para FNR, garantindo ``lower < upper``.
+    Nenhuma taxa abaixo do mensuravel e plotada. Retorna ``estimavel=False``
+    com ``reason`` quando faltam pares ou os scores sao constantes.
+    """
+    if clip is not None and not 0 < clip < 0.5:
+        raise ValueError("clip deve estar em (0, 0.5) ou None")
     genuine = np.asarray(list(genuine_scores), dtype=float).ravel()
     impostor = np.asarray(list(impostor_scores), dtype=float).ravel()
     genuine = genuine[np.isfinite(genuine)]
     impostor = impostor[np.isfinite(impostor)]
-    if genuine.size == 0 or impostor.size == 0:
-        return {"fpr": np.array([]), "fnr": np.array([]),
-                "thresholds": np.array([]), "clipped_points": 0}
+    n_gen, n_imp = int(genuine.size), int(impostor.size)
+    empty = {"fpr": np.array([]), "fnr": np.array([]),
+             "thresholds": np.array([]), "clipped_points": 0,
+             "clip_low": float("nan"), "clip_high": float("nan"),
+             "clip_rule": "", "estimavel": False, "reason": ""}
+    if n_gen < 1 or n_imp < 1:
+        empty["reason"] = f"n_genuine={n_gen} ou n_impostor={n_imp} menor que 1"
+        return empty
+    if np.all(genuine == genuine[0]) or np.all(impostor == impostor[0]):
+        empty["reason"] = "scores constantes: curva DET nao estimavel"
+        return empty
+    if clip is None:
+        clip_low = 1.0 / (2.0 * n_imp)
+        clip_high = 1.0 - 1.0 / (2.0 * n_gen)
+        if clip_low >= clip_high:
+            empty["reason"] = "limites de clipping derivados nao deixam intervalo valido"
+            return empty
+        clip_rule = (f"derivado de n: FAR >= 1/(2*{n_imp}) = {clip_low:.3g}; "
+                     f"FNR <= 1 - 1/(2*{n_gen}) = {clip_high:.6g}")
+    else:
+        clip_low, clip_high = float(clip), float(1 - clip)
+        if clip_low >= clip_high:
+            empty["reason"] = "clip explicito nao deixa intervalo valido"
+            return empty
+        clip_rule = f"clip explicito: taxas 0/1 limitadas a {clip_low:g} / {clip_high:g}"
     scores = np.concatenate([genuine, impostor])
-    labels = np.concatenate([np.ones(genuine.size), np.zeros(impostor.size)])
+    labels = np.concatenate([np.ones(n_gen), np.zeros(n_imp)])
     fpr, tpr, thresholds = roc_curve(labels, scores)
     finite = np.isfinite(thresholds)
     fpr, tpr, thresholds = fpr[finite], tpr[finite], thresholds[finite]
+    if thresholds.size == 0:
+        empty["reason"] = "sem limiares finitos"
+        return empty
     fnr = 1.0 - tpr
-    before = np.sum((fpr == 0) | (fpr == 1) | (fnr == 0) | (fnr == 1))
-    fpr_c = np.clip(fpr, clip, 1 - clip)
-    fnr_c = np.clip(fnr, clip, 1 - clip)
+    before = int(np.sum((fpr == 0) | (fpr == 1) | (fnr == 0) | (fnr == 1)))
+    fpr_c = np.clip(fpr, clip_low, clip_high)
+    fnr_c = np.clip(fnr, clip_low, clip_high)
     return {"fpr": fpr_c, "fnr": fnr_c, "thresholds": thresholds,
-            "clipped_points": int(before),
-            "clip_rule": f"taxas 0/1 substituidas por {clip:g} / {1 - clip:g}"}
+            "clipped_points": before, "clip_low": clip_low, "clip_high": clip_high,
+            "clip_rule": clip_rule, "estimavel": True, "reason": ""}

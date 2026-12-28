@@ -65,19 +65,31 @@ def plot_det_by_group(
     threshold_markers: Mapping[str, float] | None = None,
     dpi: int = 300,
 ) -> Path:
-    """DET probit FAR x FNR por grupo, com EER, limiar e notas de clipping."""
+    """DET probit FAR x FNR por grupo, com n, regra de clipping e limiar."""
     fig, ax = plt.subplots(figsize=(8.5, 6.5))
-    clipped_any = False
+    clip_notes: list[str] = []
     for group, curve in curves.items():
         fpr = np.asarray(curve.get("fpr", []), dtype=float)
         fnr = np.asarray(curve.get("fnr", []), dtype=float)
-        if fpr.size == 0 or fnr.size == 0:
+        n_m, n_n = sample_sizes.get(group, (0, 0))
+        if curve.get("estimavel") is False or fpr.size == 0 or fnr.size == 0:
+            reason = str(curve.get("reason", "curva nao estimavel"))
+            ax.plot([], [], linewidth=1.6, label=f"{group}: nao estimavel ({reason})")
+            clip_notes.append(f"{group}: {reason}")
             continue
-        clipped_any = clipped_any or int(curve.get("clipped_points", 0)) > 0
+        c_low = float(curve.get("clip_low", clip))
+        c_high = float(curve.get("clip_high", 1 - clip))
+        # Nunca plotar taxas abaixo do limite mensuravel do grupo.
+        fpr = np.clip(fpr, c_low, c_high)
+        fnr = np.clip(fnr, c_low, c_high)
         z_fpr = np.array([np.sqrt(2) * _erf_inv(2 * float(p) - 1) for p in fpr])
         z_fnr = np.array([np.sqrt(2) * _erf_inv(2 * float(p) - 1) for p in fnr])
-        n_m, n_n = sample_sizes.get(group, (0, 0))
-        ax.plot(z_fpr, z_fnr, linewidth=1.6, label=f"{group} (mated={n_m}, non={n_n})")
+        rule = str(curve.get("clip_rule", f"taxas 0/1 -> {c_low:g} / {c_high:g}"))
+        clipped = int(curve.get("clipped_points", 0))
+        short_rule = rule if len(rule) <= 90 else rule[:87] + "..."
+        ax.plot(z_fpr, z_fnr, linewidth=1.6,
+                label=f"{group} (mated={n_m}, non={n_n}; {short_rule})")
+        clip_notes.append(f"{group}: {rule}" + (" [pontos clipados]" if clipped else ""))
         if threshold_markers and group in threshold_markers:
             thr = float(threshold_markers[group])
             thresholds = np.asarray(curve.get("thresholds", []), dtype=float)
@@ -96,13 +108,11 @@ def plot_det_by_group(
     ax.set_ylabel("FNR (taxa de falsa rejeicao)")
     ax.set_title(title or "Curva DET por grupo (avaliacao tecnologica offline)")
     ax.grid(True, alpha=0.25)
-    note = f"Clipping: taxas 0/1 -> {clip:g} / {1 - clip:g}."
-    if clipped_any:
-        note += " Pontos clipados presentes."
+    note = "Regra de clipping: " + "; ".join(clip_notes)
     note += " Reprocessamento offline de pares, nao curva operacional ISO/IEC 19795-6 §6.4.3.2."
-    ax.text(0.01, -0.18, note, transform=ax.transAxes, fontsize=7, color="0.35",
+    ax.text(0.01, -0.22, note, transform=ax.transAxes, fontsize=7, color="0.35",
             wrap=True)
-    ax.legend(loc="upper right", fontsize=8, framealpha=0.9)
+    ax.legend(loc="upper right", fontsize=7.5, framealpha=0.9)
     return _save(fig, out_path, dpi)
 
 
@@ -161,43 +171,68 @@ def plot_forest_ci(
     title: str = "",
     dpi: int = 300,
 ) -> Path:
-    """Errorbar horizontal de IC 95%; linha vertical no ponto neutro, sem inf."""
+    """Forest plot com paineis por escala e ponto neutro por linha (B2).
+
+    Taxas e diferencas usam neutro 0; razoes usam neutro 1. Linhas com ponto
+    ou extremo de IC nao finito sao puladas, nunca substituidas por media do IC.
+    """
     df = ci_df.copy()
-    df = df[df["metric"].notna() & df["point"].notna()].copy()
     for col in ("point", "ci_low", "ci_high"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df[np.isfinite(df["point"])].copy()
+    finite = (
+        df["metric"].notna()
+        & np.isfinite(df["point"])
+        & np.isfinite(df["ci_low"])
+        & np.isfinite(df["ci_high"])
+        & (df["ci_low"] <= df["point"])
+        & (df["point"] <= df["ci_high"])
+    )
+    df = df[finite].copy()
     if df.empty:
         fig, ax = plt.subplots(figsize=(7, 2.5))
-        ax.text(0.5, 0.5, "SemIntervalos estimaveis", ha="center", va="center")
+        ax.text(0.5, 0.5, "Sem intervalos estimaveis", ha="center", va="center")
         ax.axis("off")
         return _save(fig, out_path, dpi)
-    # Ordem: primera metrica no topo
-    order = list(dict.fromkeys(df["metric"].astype(str)))
-    df["_y"] = df["metric"].astype(str).map({m: len(order) - 1 - i for i, m in enumerate(order)})
-    offsets = np.linspace(-0.22, 0.22, max(1, df.groupby("_y").size().max()))
-    df["_off"] = df.groupby("_y").cumcount().map(lambda k: offsets[min(k, len(offsets) - 1)])
-    fig, ax = plt.subplots(figsize=(9, max(3.0, 0.55 * len(df) + 1.5)))
-    neutral = 1.0 if "ratio" in " ".join(order).lower() else 0.0
-    for _, row in df.iterrows():
-        low = row["ci_low"] if np.isfinite(row["ci_low"]) else row["point"]
-        high = row["ci_high"] if np.isfinite(row["ci_high"]) else row["point"]
-        low = max(0.0, float(low)) if neutral == 0.0 else float(low)
-        high = max(0.0, float(high)) if neutral == 0.0 else float(high)
-        y = row["_y"] + row["_off"]
-        ax.errorbar([row["point"]], [y], xerr=[[row["point"] - low], [high - row["point"]]],
-                    fmt="o", color="tab:blue", ecolor="tab:blue", capsize=3, markersize=5)
-        ax.text(high + 0.01 * max(1.0, abs(high)), y,
-                f"{row['group']} (n={row.get('n', '?')})", va="center", fontsize=7)
-    ax.axvline(neutral, color="0.35", linestyle="--", linewidth=1.0,
-               label=f"ponto neutro = {neutral:g}")
-    ax.set_yticks(range(len(order)))
-    ax.set_yticklabels(order[::-1])
-    ax.set_ylim(-0.6, len(order) - 0.4)
-    ax.set_xlabel("Estimativa com IC 95% (valores infinitos omitidos)")
-    ax.set_title(title or "Forest plot de metricas e disparidades")
-    ax.grid(axis="x", alpha=0.25)
-    ax.legend(loc="lower right", fontsize=8)
+    metric_name = df["metric"].astype(str)
+    df["_family"] = np.where(
+        metric_name.str.lower().str.contains("ratio"), "Razoes (neutro = 1)",
+        "Taxas e diferencas (neutro = 0)"
+    )
+    families = ["Taxas e diferencas (neutro = 0)", "Razoes (neutro = 1)"]
+    present = [f for f in families if (df["_family"] == f).any()]
+    fig, axes = plt.subplots(len(present), 1, figsize=(9.5, max(3.2, 0.6 * len(df) + 1.4 * len(present))),
+                             squeeze=False)
+    skipped = int((~finite).sum())
+    for ax, family in zip(axes[:, 0], present):
+        sub = df[df["_family"] == family].copy()
+        order = list(dict.fromkeys(sub["metric"].astype(str)))
+        sub["_y"] = sub["metric"].astype(str).map({m: len(order) - 1 - i for i, m in enumerate(order)})
+        offsets = np.linspace(-0.22, 0.22, max(1, sub.groupby("_y").size().max()))
+        sub["_off"] = sub.groupby("_y").cumcount().map(lambda k: offsets[min(k, len(offsets) - 1)])
+        neutral = 1.0 if family.startswith("Razoes") else 0.0
+        for _, row in sub.iterrows():
+            point, low, high = float(row["point"]), float(row["ci_low"]), float(row["ci_high"])
+            # Sem clipping global: apenas taxas de erro sao limitadas a [0, 1].
+            if family.startswith("Taxas") and not str(row["metric"]).lower().endswith("_diff"):
+                low, high = min(max(low, 0.0), 1.0), min(max(high, 0.0), 1.0)
+            y = row["_y"] + row["_off"]
+            ax.errorbar([point], [y], xerr=[[point - low], [high - point]],
+                        fmt="o", color="tab:blue", ecolor="tab:blue", capsize=3, markersize=5)
+            ax.text(high + 0.01 * max(1.0, abs(high)), y,
+                    f"{row['group']} (n={row.get('n', '?')})", va="center", fontsize=7)
+        ax.axvline(neutral, color="0.35", linestyle="--", linewidth=1.0,
+                   label=f"ponto neutro = {neutral:g}")
+        ax.set_yticks(range(len(order)))
+        ax.set_yticklabels(order[::-1])
+        ax.set_ylim(-0.6, len(order) - 0.4)
+        ax.set_xlabel("Taxa/diferenca" if neutral == 0.0 else "Razao")
+        ax.set_title(family)
+        ax.grid(axis="x", alpha=0.25)
+        ax.legend(loc="lower right", fontsize=8)
+    fig.suptitle(title or "Forest plot de metricas e disparidades", fontsize=11)
+    if skipped:
+        fig.text(0.01, -0.02, f"{skipped} linha(s) com ponto ou IC nao finito omitidas",
+                 fontsize=7.5, color="0.35")
     return _save(fig, out_path, dpi)
 
 

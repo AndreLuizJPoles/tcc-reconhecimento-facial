@@ -311,16 +311,24 @@ def test_mxog_geometric_mean() -> None:
     assert result["n_zeros"] == 0
     assert mxog([0.10, 0.10, 0.10])["mxog"] == pytest.approx(1.0, abs=1e-9)
 
+    # Q2: sem n por grupo, zero não recebe substituto defensável;
+    # o valor legado é marcado estimavel=False com reason explícita.
     with_zero = mxog([0.0, 0.10, 0.40], zero_policy="next_detectable")
-    assert math.isfinite(with_zero["mxog"])
+    assert with_zero["estimavel"] is False
+    assert "zero sem n" in with_zero["reason"]
     assert with_zero["n_zeros"] == 1
-    assert with_zero["zero_replacement"] is not None
-    assert with_zero["zero_replacement"] > 0
-    assert with_zero["zero_policy"] == "next_detectable"
+
+    # Com (taxa, n), o zero usa o limite inferior de Wilson de 1 erro em n.
+    wilson = _require("wilson_interval")
+    with_n = mxog([(0.0, 100), (0.10, 100), (0.40, 100)])
+    assert with_n["estimavel"] is True
+    assert with_n["zero_replacement"] == pytest.approx(wilson(1, 100)[0])
+    assert math.isfinite(with_n["mxog"])
 
     dropped = mxog([0.0, 0.10, 0.40], zero_policy="drop")
     assert dropped["n_zeros"] == 1
     assert dropped["zero_replacement"] is None
+    assert dropped["estimavel"] is False
     with pytest.raises(ValueError):
         mxog([0.0, 0.10], zero_policy="desconhecida")
 
@@ -413,8 +421,55 @@ def test_det_curve_clips_without_nan() -> None:
     assert (curve["fpr"] >= 1e-5).all() and (curve["fnr"] >= 1e-5).all()
     assert curve["clipped_points"] > 0
     assert "clip_rule" in curve
+    assert curve["estimavel"] is True
     with pytest.raises(ValueError):
         det_curve(genuine, impostor, clip=0.0)
+
+
+def test_det_curve_clip_derived_from_sample_size() -> None:
+    """Q1: sem clip explicito, limites vêm de 1/(2*n_imp) e 1 - 1/(2*n_gen)."""
+    det_curve = _require("det_curve")
+    genuine = np.array([0.92, 0.84, 0.76, 0.68, 0.60, 0.55])
+    impostor = np.array([0.30, 0.25, 0.20, 0.15, 0.10, 0.05, 0.02, 0.01])
+    curve = det_curve(genuine, impostor)
+    assert curve["estimavel"] is True
+    assert curve["clip_low"] == pytest.approx(1.0 / (2.0 * len(impostor)))
+    assert curve["clip_high"] == pytest.approx(1.0 - 1.0 / (2.0 * len(genuine)))
+    assert "derivado de n" in curve["clip_rule"]
+    assert (curve["fpr"] >= curve["clip_low"] - 1e-12).all()
+    assert (curve["fnr"] <= curve["clip_high"] + 1e-12).all()
+
+
+def test_mxog_not_estimable_without_n_for_zero() -> None:
+    """Q2: zero sem n não ganha epsilon arbitrário; motivo é declarado."""
+    mxog = _require("mxog")
+    result = mxog([0.0, 0.10, 0.40], zero_policy="next_detectable")
+    assert result["estimavel"] is False
+    assert result["reason"]
+    assert "sem n" in result["reason"].lower()
+    wilson = _require("wilson_interval")
+    with_n = mxog([(0.0, 100), (0.10, 100), (0.40, 100)])
+    assert with_n["estimavel"] is True
+    assert with_n["zero_replacement"] == pytest.approx(wilson(1, 100)[0])
+
+
+def test_det_curve_not_estimable_for_n_lt_1_or_constant_scores() -> None:
+    """Q3: n<1 ou scores constantes devolvem estimavel=False + reason."""
+    det_curve = _require("det_curve")
+    empty = det_curve([], [0.1, 0.2])
+    assert empty["estimavel"] is False
+    assert "menor que 1" in empty["reason"]
+    assert len(empty["fpr"]) == 0
+
+    constant_genuine = det_curve(np.full(10, 0.8), np.array([0.1, 0.2, 0.3]))
+    assert constant_genuine["estimavel"] is False
+    assert "constantes" in constant_genuine["reason"]
+    assert len(constant_genuine["fpr"]) == 0
+
+    constant_impostor = det_curve(np.array([0.8, 0.7, 0.6]), np.full(10, 0.2))
+    assert constant_impostor["estimavel"] is False
+    assert "constantes" in constant_impostor["reason"]
+    assert len(constant_impostor["fpr"]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -590,3 +645,269 @@ def test_threshold_policy_recorded(script_name: str) -> None:
         args = parser([])
         assert hasattr(args, "threshold_policy")
         assert args.threshold_policy in ("unico_global", "por_grupo")
+
+
+# ---------------------------------------------------------------------------
+# Correções obrigatórias do parecer do CICLO 3 (B1-B4)
+# ---------------------------------------------------------------------------
+
+
+def _csv_identities(tmp_path: Path) -> Path:
+    """CSV sintético com prefixos de arquivo idênticos para identidades distintas."""
+    rows = []
+    for i in range(6):
+        ident = f"id_{i}"
+        group = "A" if i < 3 else "B"
+        for k in range(2):
+            rows.append(
+                {
+                    "image_path": f"img_{i}_{k}.jpg",
+                    "identity": ident,
+                    "demographic_group": group,
+                }
+            )
+    csv_path = tmp_path / "synthetic_audit.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    return csv_path
+
+
+def test_generate_pairs_propagates_identity1_and_identity2(tmp_path: Path) -> None:
+    """B3: os pares devem carregar as identidades do CSV, não só o prefixo do arquivo."""
+    data_loader = _load("data_loader")
+    csv_path = _csv_identities(tmp_path)
+    dataset = data_loader.DemographicDataset(csv_path, base_dir=tmp_path)
+    pairs = dataset.generate_pairs(
+        genuine_per_identity=1, impostor_per_identity=2, seed=17
+    )
+    assert {"identity1", "identity2"}.issubset(pairs.columns)
+    # Todo par genuíno vem de uma única identidade do CSV.
+    genuine = pairs[pairs["label"] == 1]
+    impostor = pairs[pairs["label"] == 0]
+    assert len(genuine) > 0 and len(impostor) > 0
+    assert (genuine["identity1"] == genuine["identity2"]).all()
+    assert (impostor["identity1"] != impostor["identity2"]).all()
+    known = set(dataset.df["identity"])
+    assert set(pairs["identity1"]).issubset(known)
+    assert set(pairs["identity2"]).issubset(known)
+    # O prefixo do arquivo não é identidade: id_0/img_0_* vs id_1/img_1_*
+    # são distintos no CSV e devem permanecer distintos nos pares.
+    assert pairs["identity1"].nunique() >= 5
+
+
+def test_bootstrap_pairs_ci_resamples_identities_not_paths_or_loose_pairs() -> None:
+    """B3/A2: reamostra identidades; pares da mesma identidade viajam juntos."""
+    bootstrap_pairs_ci = _require("bootstrap_pairs_ci")
+    # 12 identidades; cada uma tem 4 pares (2 genuínos + 2 impostores).
+    # scores por identidade são constantes e extremos (1.0 ou 0.0), de modo
+    # que reamostrar por identidade dá IC ~ [0.17, 0.83], enquanto reamostrar
+    # pares soltos daria IC ~ [0.40, 0.60]. Prefixos de arquivo são todos
+    # "mesmo_prefixo", então reamostrar por prefixo daria IC degenerado.
+    rows = []
+    for i in range(12):
+        ident = f"ident_{i}"
+        score = 1.0 if i < 6 else 0.0
+        for k in range(4):
+            rows.append(
+                {
+                    "path1": f"mesmo_prefixo_{i}_{k}_a.jpg",
+                    "path2": f"mesmo_prefixo_{i}_{k}_b.jpg",
+                    "identity1": ident,
+                    "identity2": "outra_identidade" if k >= 2 else ident,
+                    "label": 1 if k < 2 else 0,
+                    "score": score,
+                    "similarity": score,
+                }
+            )
+    pairs = pd.DataFrame(rows)
+    def statistic(genuine, impostor):
+        return float(np.mean(np.concatenate([genuine, impostor])))
+
+    low, high = bootstrap_pairs_ci(
+        pairs, statistic, n_bootstrap=400, alpha=0.05, seed=31,
+    )
+    assert low < 0.35 and high > 0.65
+    assert low <= 0.5 <= high
+
+    # Reprodutibilidade com a mesma semente.
+    again = bootstrap_pairs_ci(
+        pairs, statistic, n_bootstrap=400, alpha=0.05, seed=31,
+    )
+    assert (low, high) == pytest.approx(again)
+
+    # Estatística separada por label: scores genuinos e impostores não se misturam.
+    def gap(genuine, impostor):
+        return float(np.mean(genuine) - np.mean(impostor))
+
+    low_gap, high_gap = bootstrap_pairs_ci(pairs, gap, n_bootstrap=200, seed=5)
+    assert math.isfinite(low_gap) and math.isfinite(high_gap)
+    assert low_gap <= 0.0 <= high_gap
+
+
+def test_plot_forest_ci_neutral_per_row_and_no_invented_point(tmp_path: Path) -> None:
+    """B2: neutro 1 para _ratio, 0 para _diff/taxas; point=NaN não inventa ponto."""
+    import matplotlib.pyplot as plt
+
+    plots = _load("fairness_plots")
+    ci_df = pd.DataFrame(
+        {
+            "metric": ["fmr_ratio", "fmr_diff", "fnmr", "fmr"],
+            "group": ["B/A", "B-A", "B", "A"],
+            "point": [2.0, 0.04, 0.10, np.nan],
+            "ci_low": [1.2, 0.01, 0.05, 0.01],
+            "ci_high": [3.5, 0.09, 0.18, 0.05],
+            "n": [100, 100, 50, 100],
+            "seed": [42, 42, 42, 42],
+        }
+    )
+    out = tmp_path / "forest_neutral.png"
+    plots.plot_forest_ci(ci_df, out)
+    assert out.exists() and out.stat().st_size > 0
+    plt.close("all")
+
+    src = Path(plots.__file__).read_text(encoding="utf-8")
+    forest_src = src[src.find("def plot_forest_ci") : src.find("def plot_fmr_confusion_heatmap")]
+    # Paineis separados: neutro 1 para razões, 0 para taxas/diferenças.
+    assert 'Razoes (neutro = 1)' in forest_src
+    assert 'Taxas e diferencas (neutro = 0)' in forest_src
+    assert 'neutral = 1.0 if family.startswith("Razoes") else 0.0' in forest_src
+    assert 'neutral = 1.0 if "ratio" in " ".join(order).lower() else 0.0' not in forest_src
+    # Sem fallback que invente point a partir do IC.
+    assert 'np.isfinite(df["point"])' in forest_src
+    assert "mean" not in forest_src.lower()
+
+
+def test_intra_group_consistency_in_demographic_audit_and_plots(tmp_path: Path) -> None:
+    """B1/B4: DET e bootstrap de FMR/FNMR usam só impostores intra-grupo e não inventam ponto."""
+    audit_demographic = _load("audit_demographic")
+    src = Path(audit_demographic.__file__).read_text(encoding="utf-8")
+    # Pool único de scores genuinos+impostores no mesmo bootstrap foi removido.
+    assert "bootstrap_pairs_ci" in src
+    assert "identity1" in src and "identity2" in src
+    # DET por grupo e notas de score usam máscara intra-grupo.
+    assert "within_group_impostor_mask" in src
+
+
+def test_scripts_bootstrap_uses_csv_identity_column() -> None:
+    """B3: os 3 scripts devem usar identity1/identity2, não prefixo do caminho."""
+    for name in ("audit_global", "audit_demographic", "audit_thresholds"):
+        script = _load(name)
+        src = Path(script.__file__).read_text(encoding="utf-8")
+        assert "bootstrap_pairs_ci" in src, f"{name} não usa bootstrap_pairs_ci"
+        assert "identity1" in src or "within_group_impostor_mask" in src
+        assert "split(\"_\")[0]" not in src
+        assert "Path(p).stem" not in src
+
+
+# ---------------------------------------------------------------------------
+# Correções obrigatórias B5-B6 do parecer do CICLO 3
+# ---------------------------------------------------------------------------
+
+
+def _pairs_with_identities_for_threshold(seed: int = 9) -> pd.DataFrame:
+    """Pares sintéticos intra+inter com identity1/identity2 e scores separáveis."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    idents = [f"id_{i}" for i in range(16)]
+    groups = {ident: ("A" if i < 8 else "B") for i, ident in enumerate(idents)}
+    for ident in idents:
+        for _ in range(3):
+            rows.append(
+                {
+                    "group1": groups[ident],
+                    "group2": groups[ident],
+                    "identity1": ident,
+                    "identity2": ident,
+                    "label": 1,
+                    "similarity": float(rng.normal(0.80, 0.04)),
+                }
+            )
+    for i, a in enumerate(idents):
+        for b in idents[i + 1 :]:
+            # Metade dos impostores é intra-grupo, metade inter-grupo.
+            for _ in range(2):
+                rows.append(
+                    {
+                        "group1": groups[a],
+                        "group2": groups[b],
+                        "identity1": a,
+                        "identity2": b,
+                        "label": 0,
+                        "similarity": float(rng.normal(0.25, 0.05)),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_bootstrap_pairs_ci_accepts_impostor_mask() -> None:
+    """B5: impostor_mask opcional permite calibrar só impostores sem descartar replicações."""
+    bootstrap_pairs_ci = _require("bootstrap_pairs_ci")
+    pairs = _pairs_with_identities_for_threshold()
+    within = metrics.within_group_impostor_mask(pairs)
+
+    def top_impostor(genuine, impostor):
+        return float(np.max(impostor)) if impostor.size else float("nan")
+
+    low, high = bootstrap_pairs_ci(
+        pairs, top_impostor, n_bootstrap=200, alpha=0.05, seed=21,
+        impostor_mask=within,
+    )
+    assert math.isfinite(low) and math.isfinite(high)
+    assert low <= high
+    expected_max = float(pairs.loc[within, "similarity"].max())
+    assert low <= expected_max + 1e-9 <= high + 1e-9
+
+
+def test_threshold_bootstrap_ci_returns_finite_bounds() -> None:
+    """B5: IC do limiar não sai NaN quando há pares intra+inter e identity1/identity2."""
+    audit_thresholds = _load("audit_thresholds")
+    pairs = _pairs_with_identities_for_threshold()
+    within = metrics.within_group_impostor_mask(pairs)
+    target_far = 0.05
+    point = audit_thresholds.find_threshold_for_far(
+        pairs.loc[within, "similarity"].to_numpy(), target_far
+    )
+    low, high = audit_thresholds.threshold_bootstrap_ci(
+        pairs, target_far=target_far, within=within,
+        n_bootstrap=200, alpha=0.05, seed=21,
+    )
+    assert math.isfinite(low) and math.isfinite(high), f"IC NaN: {(low, high)}"
+    assert low <= high
+    # Limites ficam na faixa dos scores impostores intra-grupo, não colados em 0/1.
+    imp_scores = pairs.loc[within, "similarity"].to_numpy()
+    assert imp_scores.min() - 0.05 <= low <= high <= imp_scores.max() + 0.05
+    assert -1.0 <= point <= 1.0
+
+
+def test_forest_ci_includes_disparity_diff_and_ratio_rows(tmp_path: Path) -> None:
+    """B6: _forest_ci.png recebe taxas E disparidades _diff/_ratio do df_disp."""
+    import matplotlib.pyplot as plt
+
+    audit_demographic = _load("audit_demographic")
+    src = Path(audit_demographic.__file__).read_text(encoding="utf-8")
+    assert "df_disp" in src
+
+    # O dataframe montado para plot_forest_ci deve conter linhas _diff e _ratio.
+    assert "forest_rate_rows" in src
+    assert "_diff" in src and "_ratio" in src
+    # Não pode passar apenas forest_rate_rows ao plot_forest_ci.
+    forest_call = src[src.find("plot_forest_ci(") : src.find("plot_fmr_confusion_heatmap(")]
+    assert "forest_rate_rows" not in forest_call or "df_disp" in forest_call or "disp" in forest_call.lower()
+
+    # Verificação funcional: o forest com taxas + _diff/_ratio gera PNG válido
+    # com dois painéis (neutro 0 e neutro 1).
+    plots = _load("fairness_plots")
+    ci_df = pd.DataFrame(
+        {
+            "metric": ["FMR_intra", "FNMR_intra", "FP_diff", "FP_ratio", "FN_diff", "FN_ratio"],
+            "group": ["A", "A", "max-min", "max/min", "max-min", "max/min"],
+            "point": [0.05, 0.10, 0.08, 2.5, 0.04, 1.6],
+            "ci_low": [0.02, 0.06, 0.01, 1.2, 0.01, 1.1],
+            "ci_high": [0.10, 0.18, 0.15, 4.2, 0.09, 2.4],
+            "n": [100, 50, 100, 100, 50, 50],
+            "seed": [42, 42, 42, 42, 42, 42],
+        }
+    )
+    out = tmp_path / "forest_with_disparities.png"
+    plots.plot_forest_ci(ci_df, out)
+    assert out.exists() and out.stat().st_size > 0
+    plt.close("all")

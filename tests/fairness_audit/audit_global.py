@@ -23,6 +23,7 @@ from src.evaluation import FaceComparator
 from src.preprocessing import load_image
 from tests.fairness_audit.common import effective_device, extract_embeddings, multi_face_parser
 from tests.fairness_audit.metrics import (
+    bootstrap_pairs_ci,
     compute_eer,
     compute_far_frr,
     compute_roc,
@@ -31,71 +32,6 @@ from tests.fairness_audit.metrics import (
 )
 from tests.fairness_audit.fairness_plots import plot_det_by_group
 from tests.fairness_audit.data_loader import DemographicDataset
-
-
-def subject_ids_from_pairs(pairs_df: pd.DataFrame) -> pd.DataFrame:
-    """Atribui um par genuíno a cada sujeito/identidade e impostores ao par de identidades.
-
-    O bootstrap por sujeito (identidade) evita tratar vários pares com a mesma
-    imagem como independentes. Para impostores, usa-se a identidade de path1
-    como grupo de reamostragem, preservando o pareamento mated/non-mated.
-    """
-    df = pairs_df.copy()
-    df["id1"] = df["path1"].astype(str)
-    df["id2"] = df["path2"].astype(str)
-    # Chave estável por arquivo: o bootstrap reamostra identidades via id1/id2
-    return df
-
-
-def subject_bootstrap_ci(
-    pairs_df: pd.DataFrame,
-    statistic_func,
-    n_bootstrap: int = 1000,
-    alpha: float = 0.05,
-    seed: int = 42,
-) -> tuple[float, float]:
-    """IC por bootstrap reamostrando sujeitos/identidades (não pares soltos)."""
-    # Identidade aproximada pelo prefixo do nome do arquivo antes do separador
-    # de índice; quando não há separador, usa o próprio caminho como sujeito.
-    def identity_key(path: str) -> str:
-        name = Path(str(path)).stem
-        for sep in ("_", "-", "."):
-            if sep in name:
-                return name.rsplit(sep, 1)[0]
-        return name
-
-    id1 = pairs_df["path1"].map(identity_key).to_numpy()
-    id2 = pairs_df["path2"].map(identity_key).to_numpy()
-    subjects = np.unique(np.concatenate([id1, id2]))
-    # Mapa de pares por sujeito: cada par é herdado por id1 e id2 quando genuíno,
-    # ou por id1 (impostor) para manter a contagem de pares estável.
-    by_subject: dict[str, list[int]] = {s: [] for s in subjects}
-    for idx, (a, b, label) in enumerate(zip(id1, id2, pairs_df["label"].to_numpy())):
-        by_subject[a].append(idx)
-        if label == 1:
-            by_subject[b].append(idx)
-    all_idx = np.arange(len(pairs_df))
-    rng = np.random.default_rng(seed)
-    stats = []
-    for _ in range(n_bootstrap):
-        picked = rng.choice(subjects, size=len(subjects), replace=True)
-        idx = np.concatenate([np.asarray(by_subject[s], dtype=int) for s in picked if by_subject[s]])
-        if idx.size == 0:
-            continue
-        sample = pairs_df.iloc[np.unique(idx)]
-        g = sample[sample["label"] == 1]["similarity"].to_numpy()
-        i = sample[sample["label"] == 0]["similarity"].to_numpy()
-        if g.size < 2 or i.size < 2:
-            continue
-        try:
-            value = statistic_func(g, i)
-        except (ValueError, IndexError):
-            continue
-        if np.isfinite(value):
-            stats.append(float(value))
-    if len(stats) < 10:
-        return float("nan"), float("nan")
-    return float(np.percentile(stats, 100 * alpha / 2)), float(np.percentile(stats, 100 * (1 - alpha / 2)))
 
 
 def package_versions() -> str:
@@ -180,7 +116,7 @@ def main():
     ci_rows = []
     for metric_name, func in stats_funcs.items():
         point = float(func(genuine, impostor))
-        low, high = subject_bootstrap_ci(
+        low, high = bootstrap_pairs_ci(
             pairs_df, func, n_bootstrap=args.n_bootstrap, alpha=0.05, seed=args.seed
         )
         ci_rows.append({
@@ -202,7 +138,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     prefix = out.name
 
-    pairs_df[["group1", "group2", "label", "similarity"]].to_csv(
+    pairs_df[["group1", "group2", "identity1", "identity2", "label", "similarity"]].to_csv(
         out.parent / f"{prefix}_scores.csv", index=False
     )
     df_ci.to_csv(out.parent / f"{prefix}_ci.csv", index=False)
