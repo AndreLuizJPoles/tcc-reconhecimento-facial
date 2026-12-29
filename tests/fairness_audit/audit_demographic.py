@@ -67,6 +67,7 @@ def subject_pool_ci(
     amostra e misturá-los seria estatisticamente incorreto (B1). Aqui as
     identidades amostradas vêm exclusivamente de ``identity1``/``identity2`` do
     CSV, nunca de prefixo de nome de arquivo nem de scores soltos (A2/B3).
+    As repeticoes dos sorteios de identidade sao preservadas (PR 7).
     """
     required = {"identity1", "identity2", "similarity"}
     if not required.issubset(set(pairs_df.columns)):
@@ -79,14 +80,19 @@ def subject_pool_ci(
     identities = np.array(sorted(set(df["identity1"]) | set(df["identity2"])))
     if identities.size < 2 or df.empty:
         return float("nan"), float("nan")
-    id1 = df["identity1"].to_numpy()
-    id2 = df["identity2"].to_numpy()
+    id_to_idx = {value: i for i, value in enumerate(identities)}
+    i1 = df["identity1"].map(id_to_idx).to_numpy(dtype=int)
+    i2 = df["identity2"].map(id_to_idx).to_numpy(dtype=int)
     scores = df["similarity"].to_numpy(dtype=float)
     rng = np.random.default_rng(seed)
     stats = []
     for _ in range(n_bootstrap):
-        sampled = set(identities[rng.integers(0, identities.size, size=identities.size)])
-        keep = np.array([a in sampled or b in sampled for a, b in zip(id1, id2)], dtype=bool)
+        counts = np.bincount(
+            rng.integers(0, identities.size, size=identities.size),
+            minlength=identities.size,
+        )
+        mult = np.where(i1 == i2, counts[i1], counts[i1] + counts[i2])
+        keep = np.repeat(np.arange(scores.size), mult)
         if not keep.any():
             continue
         try:
@@ -162,7 +168,7 @@ def main():
     args = parser.parse_args()
 
     dataset = DemographicDataset(args.csv, args.base_dir)
-    pairs_df = dataset.generate_pairs(genuine_per_identity=2, impostor_per_identity=2, seed=args.bootstrap_seed)
+    pairs_df = dataset.generate_pairs(genuine_per_identity=2, impostor_per_identity=2, seed=args.seed)
     extra_cols = extra_demographic_columns(dataset.df, args.demographic_columns)
     dataset.df["_row_key"] = dataset.df["image_path"].astype(str)
     for col in extra_cols:
@@ -504,9 +510,13 @@ def main():
         out.parent / f"{prefix}_confusion_heatmap.png",
         title=f"FMR group1 x group2 (limiar {threshold:.4f})",
     )
-    intra_only = pairs_df[within_mask.loc[pairs_df.index]]
+    # Curva FAR/FRR: genuinos de todos os grupos + APENAS impostores intra-grupo,
+    # para que FRR tenha o que medir e FAR continue coerente com FMR_intra.
+    threshold_frame = pd.concat(
+        [pairs_df[pairs_df["label"] == 1], pairs_df[within_mask & (pairs_df["label"] == 0)]]
+    )
     plot_threshold_curves(
-        intra_only[["group1", "group2", "label", "similarity"]],
+        threshold_frame[["group1", "group2", "label", "similarity"]],
         args.target_far,
         n_imp_global,
         out.parent / f"{prefix}_threshold_curves.png",
@@ -517,7 +527,7 @@ def main():
         f.write("escopo: avaliacao tecnologica de pares estaticos offline; NAO conforme ISO/IEC 19795-6:2012 nem 19795-10:2024\n")
         f.write(f"model: {args.model}\ndevice: {device_info}\n")
         f.write(f"multi_face_policy: {args.multi_face_policy}\nextract_stats: {extract_stats}\n")
-        f.write(f"seed: {args.bootstrap_seed}\nn_bootstrap: {args.n_bootstrap}\n")
+        f.write(f"seed: {args.seed}\nbootstrap_seed: {args.bootstrap_seed}\nn_bootstrap: {args.n_bootstrap}\n")
         f.write(f"label_provenance: {args.label_provenance}\nthreshold_policy: {args.threshold_policy}\n")
         f.write(f"threshold: {threshold}\ntarget_far: {args.target_far}\n")
         f.write(f"demographic_columns_extras: {extra_cols}\n")

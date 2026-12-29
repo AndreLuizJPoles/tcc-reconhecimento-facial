@@ -141,13 +141,14 @@ def bootstrap_pairs_ci(
     """IC por reamostragem de identidades do CSV, com reposicao (A2/B3/B5).
 
     ``pairs_df`` deve ter ``identity1``, ``identity2``, ``label`` e
-    ``similarity``. Cada replicacao sorteia identidades com reposicao e inclui
-    cada par uma unica vez quando ``identity1`` ou ``identity2`` pertence ao
-    conjunto amostrado; aplica ``statistic_func(genuine_scores,
-    impostor_scores)``. ``impostor_mask`` (alinhada a ``pairs_df.index``)
-    restringe APENAS os impostores, mantendo genuinos de todos os pares
-    amostrados. O ponto observado e calculado pelo chamador sobre todos os
-    pares, nunca como media do IC. Devolve NaN se amostra insuficiente.
+    ``similarity``. Cada replicacao sorteia identidades com reposicao e repete
+    cada par tantas vezes quantas as identificacoes sorteadas as quais ele
+    pertence (sem descartar repeticoes com ``set()``); aplica
+    ``statistic_func(genuine_scores, impostor_scores)``. ``impostor_mask``
+    (alinhada a ``pairs_df.index``) restringe APENAS os impostores, mantendo
+    genuinos de todos os pares amostrados. O ponto observado e calculado pelo
+    chamador sobre todos os pares, nunca como media do IC. Devolve NaN se
+    amostra insuficiente.
     """
     required = {"identity1", "identity2", "label", "similarity"}
     if not required.issubset(set(pairs_df.columns)):
@@ -173,21 +174,29 @@ def bootstrap_pairs_ci(
     identities = np.array(sorted(set(df["identity1"]) | set(df["identity2"])))
     if identities.size < 2:
         return float("nan"), float("nan")
-    id1 = df["identity1"].to_numpy()
-    id2 = df["identity2"].to_numpy()
+    id_to_idx = {value: i for i, value in enumerate(identities)}
+    i1 = df["identity1"].map(id_to_idx).to_numpy(dtype=int)
+    i2 = df["identity2"].map(id_to_idx).to_numpy(dtype=int)
     labels = df["label"].to_numpy()
     scores = df["similarity"].to_numpy(dtype=float)
     rng = np.random.default_rng(seed)
     stats = []
     for _ in range(n_bootstrap):
-        sampled = set(identities[rng.integers(0, identities.size, size=identities.size)])
-        keep = np.array([a in sampled or b in sampled for a, b in zip(id1, id2)], dtype=bool)
+        counts = np.bincount(
+            rng.integers(0, identities.size, size=identities.size),
+            minlength=identities.size,
+        )
+        # Cada par entra uma vez por identidade sorteada a que pertence;
+        # quando as duas pontas sao a mesma identidade, conta-se uma vez por
+        # sorteio dessa identidade, nao duas.
+        mult = np.where(i1 == i2, counts[i1], counts[i1] + counts[i2])
+        keep = np.repeat(np.arange(scores.size), mult)
         if not keep.any():
             continue
-        genuine = scores[keep & (labels == 1)]
-        imp_keep = keep & (labels == 0)
+        genuine = scores[keep][labels[keep] == 1]
+        imp_keep = keep[labels[keep] == 0]
         if mask is not None:
-            imp_keep = imp_keep & mask
+            imp_keep = imp_keep[mask[imp_keep]]
         impostor = scores[imp_keep]
         if genuine.size == 0 or impostor.size == 0:
             continue

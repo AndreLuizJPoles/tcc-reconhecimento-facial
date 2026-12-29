@@ -911,3 +911,73 @@ def test_forest_ci_includes_disparity_diff_and_ratio_rows(tmp_path: Path) -> Non
     plots.plot_forest_ci(ci_df, out)
     assert out.exists() and out.stat().st_size > 0
     plt.close("all")
+
+
+# ---------------------------------------------------------------------------
+# Comentários da revisão da PR 7
+# ---------------------------------------------------------------------------
+
+
+def test_requirements_declares_pandas() -> None:
+    """PR 7 #1: pandas e dependência de primeira linha, não só um extra local."""
+    root = Path(__file__).resolve().parents[1]
+    lines = [ln.strip().lower() for ln in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()]
+    assert any(ln.startswith("pandas>=") or ln.startswith("pandas==") for ln in lines)
+
+
+def test_bootstrap_pairs_ci_preserves_identity_draw_repetitions() -> None:
+    """PR 7 #4: sorteios repetidos de identidade repetem os pares (sem set())."""
+    bootstrap_pairs_ci = _require("bootstrap_pairs_ci")
+    rows = []
+    for i in range(10):
+        ident = f"id_{i}"
+        score = 1.0 if i < 5 else 0.0
+        for k in range(4):
+            rows.append({
+                "identity1": ident,
+                "identity2": "outra" if k >= 2 else ident,
+                "label": 1 if k < 2 else 0,
+                "similarity": score,
+            })
+    pairs = pd.DataFrame(rows)
+
+    def statistic(genuine, impostor):
+        return float(np.mean(np.concatenate([genuine, impostor])))
+
+    low, high = bootstrap_pairs_ci(pairs, statistic, n_bootstrap=150, alpha=0.05, seed=31)
+    identities = np.array(sorted(set(pairs["identity1"]) | set(pairs["identity2"])))
+    idx = {v: i for i, v in enumerate(identities)}
+    i1 = pairs["identity1"].map(idx).to_numpy()
+    i2 = pairs["identity2"].map(idx).to_numpy()
+    labels = pairs["label"].to_numpy()
+    scores = pairs["similarity"].to_numpy(dtype=float)
+    rng = np.random.default_rng(31)
+    collapsed = []
+    for _ in range(150):
+        sampled = set(rng.integers(0, identities.size, size=identities.size).tolist())
+        keep = np.array([a in sampled or b in sampled for a, b in zip(i1, i2)], dtype=bool)
+        g = scores[keep][labels[keep] == 1]
+        im = scores[keep][labels[keep] == 0]
+        if g.size and im.size:
+            collapsed.append(statistic(g, im))
+    set_low, set_high = np.percentile(collapsed, [2.5, 97.5])
+    assert low < set_low < set_high < high
+
+
+def test_demographic_seed_and_far_frr_plot_scope() -> None:
+    """PR 7 #2/#3: --seed gera os pares e o gráfico FAR/FRR inclui genuínos."""
+    src = Path(_load("audit_demographic").__file__).read_text(encoding="utf-8")
+    assert "generate_pairs(" in src and "seed=args.seed)" in src
+    assert "seed=args.bootstrap_seed)" not in src
+    assert "threshold_frame = pd.concat(" in src
+    assert 'pairs_df[pairs_df["label"] == 1]' in src
+    assert "plot_threshold_curves(" in src
+
+
+def test_threshold_resolution_checked_per_group() -> None:
+    """PR 7 #5: checagem de resolução usa n_impostores de cada grupo."""
+    src = Path(_load("audit_thresholds").__file__).read_text(encoding="utf-8")
+    assert "check_target_far(" in src
+    assert "len(impostor)" in src
+    assert "target_far_resolvavel" in src
+

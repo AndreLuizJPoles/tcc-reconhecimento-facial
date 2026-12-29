@@ -142,10 +142,12 @@ def main():
     n_imp_global = int(((pairs_df["label"] == 0) & within).sum())
     min_far = min_resolvable_far(n_imp_global, alpha=0.05)
 
-    resolution = check_target_far(args.target_far, n_imp_global, strict=not args.allow_unresolvable)
+    # Conferência global é informativa; a resolução que vale é a de cada grupo,
+    # pois os limiares são calibrados por grupo (PR 7).
+    resolution = check_target_far(args.target_far, n_imp_global, strict=False)
     resolvable = bool(resolution["ok"])
     if not resolvable:
-        print(f"AVISO: target_far={args.target_far:g} abaixo da resolução (~{min_far:g} com n_impostores={n_imp_global}); "
+        print(f"AVISO global: target_far={args.target_far:g} abaixo da resolução (~{min_far:g} com n_impostores={n_imp_global}); "
               "resultados apenas ilustrativos.")
 
     out = Path(args.output)
@@ -162,6 +164,13 @@ def main():
         genuine = subset[subset["label"] == 1]["similarity"].to_numpy()
         if len(impostor) == 0 or len(genuine) == 0:
             continue
+        group_min_far = min_resolvable_far(len(impostor), alpha=0.05)
+        group_resolution = check_target_far(
+            args.target_far, len(impostor), strict=not args.allow_unresolvable
+        )
+        if not group_resolution["ok"]:
+            print(f"AVISO grupo {group}: target_far={args.target_far:g} abaixo da resolução "
+                  f"(~{group_min_far:g} com n_impostores={len(impostor)}); resultados apenas ilustrativos.")
         t = find_threshold_for_far(impostor, args.target_far)
         frr = float(np.mean(genuine < t))
         far_real = float(np.mean(impostor >= t))
@@ -177,7 +186,8 @@ def main():
             "far_at_threshold": far_real,
             "n_genuine": len(genuine),
             "n_impostores_intra": len(impostor),
-            "min_resolvable_far": min_resolvable_far(len(impostor), alpha=0.05),
+            "min_resolvable_far": group_min_far,
+            "target_far_resolvavel": bool(group_resolution["ok"]),
             "device": device_info,
             "multi_face_policy": args.multi_face_policy,
         }
@@ -199,13 +209,17 @@ def main():
         f.write(f"label_provenance: {args.label_provenance}\nthreshold_policy: {args.threshold_policy}\n")
         f.write(f"n_pares: {len(pairs_df)}\nn_impostores_intra_grupo: {n_imp_global}\n")
         f.write(f"min_resolvable_far: {min_far}\nupper_95_bound_at_zero: {min_far}\n")
-        f.write(f"target_far_resolvavel: {resolvable}\nallow_unresolvable: {args.allow_unresolvable}\n")
-        f.write(f"check_target_far: {resolution}\n")
+        f.write(f"target_far_resolvavel_global: {resolvable}\nallow_unresolvable: {args.allow_unresolvable}\n")
+        f.write(f"check_target_far_global: {resolution}\n")
+        f.write("check_target_far_rule: resolucao verificada por grupo (n_impostores_intra de cada grupo)\n")
         f.write("impostor_group_rule: apenas pares intra-grupo para calibrar FMR (correcao RC9)\n")
         f.write(f"versoes: {package_versions()}\n")
 
+    threshold_frame = pd.concat(
+        [pairs_df[pairs_df["label"] == 1], pairs_df[within & (pairs_df["label"] == 0)]]
+    )
     plot_threshold_curves(
-        pairs_df[["group1", "group2", "label", "similarity"]],
+        threshold_frame[["group1", "group2", "label", "similarity"]],
         args.target_far,
         n_imp_global,
         out.parent / f"{prefix}_threshold_curves.png",
