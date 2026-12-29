@@ -35,7 +35,20 @@
    - `--n-bootstrap` (padrão 1000) e `--bootstrap-seed`/`--seed`: controlam os intervalos de confiança.
    - `--allow-unresolvable` em `audit_thresholds.py`: transforma o erro de alvo abaixo da resolução em aviso.
 
-Os resultados são salvos sob `results/fairness_audit/` (`--output` controla o prefixo; diretório gitignored). Todos os relatórios registram o **device/provider efetivo**, não apenas o valor pedido em `--device`.
+Os resultados são salvos sob `results/fairness_audit/` (`--output` controla o prefixo). Todos os relatórios registram o **device/provider efetivo**, não apenas o valor pedido em `--device`.
+
+### Resultados reais de ArcFace e AuraFace em CPU/GPU (sem CSV)
+
+`gen_real_audit.py` gera **resultados reais** das 4 combinações (`arcface`/`auraface` × `cpu`/`gpu`) a partir dos pares 1:1 já alinhados em `data/verification/*.bin`, sem download, e grava em cada pasta os 5 gráficos P0, CSVs de scores/métricas/ICs e `RESULTADOS_AUDITORIA_REAL.MD`:
+
+```bash
+python tests/fairness_audit/gen_real_audit.py --check-env   # diagnostico de interpretador/providers
+python tests/fairness_audit/gen_real_audit.py               # 4 combinacoes (CPU + GPU)
+# opções: --models, --devices, --benchmarks, --n-genuine-per-bench, --n-impostor-per-bench,
+#         --seed, --bootstrap-seed, --n-bootstrap, --target-far, --batch-size, --output, --no-md, --check-env
+```
+
+Requer os pesos locais (`~/.insightface/models/buffalo_l/` e `Models/glintr100.onnx`) e, para `--devices gpu`, `onnxruntime` com `CUDAExecutionProvider` disponível. **Ambiente:** o `python` do PATH e `.venv` rodam só CPU; `.venv-gpu` tem `CUDAExecutionProvider` (DLLs CUDA/cublasLt carregadas via `ort.preload_dlls()`). Não é necessário ativar `.venv-gpu` manualmente: quando `--devices gpu` está ativo e o interpretador atual não tem CUDA, o script redireciona automaticamente para `.venv-gpu/Scripts/python.exe`; se a GPU não estiver efetiva, falha explicitamente em vez de rotular CPU como GPU. Para só CPU, use `--devices cpu`. **Escopo:** avaliação tecnológica de pares estáticos; não há *ground truth* demográfico local, então os "grupos" são as 5 condições de verificação dos benchmarks, nunca raça/sexo/idade inferidos da face (19795-10 §5.2.1). Ver `results/fairness_audit/RESULTADOS_AUDITORIA_REAL.MD` para números, gráficos e a análise de conformidade parcial.
 
 ## O que cada teste entrega
 
@@ -43,6 +56,7 @@ Os resultados são salvos sob `results/fairness_audit/` (`--output` controla o p
 2. **`audit_demographic.py`** — FMR **intra-grupo** (diagonal da matriz, usado nas medidas de equidade) separado de FMR **inter-grupo** (fora da diagonal, corrigindo a antiga regra RC9 que misturava os dois), FNMR intra-grupo, IC 95% (Wilson e bootstrap), FPD/FND (diferença e razão, **sem `inf`**), Gini, MXOG, média geométrica, deslocamento de scores (`mated`/`non-mated`), `_scores.csv`, `_ci.csv`, `_fmr_matrix.csv`, `_disparities.csv`, `_equitability.csv` (FMR intra-grupo), `_equitability_FNMR_intra.csv` (FNMR intra-grupo), `_score_shift.csv`, `_run_info.txt` e os 5 gráficos P0: `_det.png`, `_score_distributions.png`, `_forest_ci.png` (taxas e disparidades `_diff`/`_ratio` com IC 95%, em painéis separados por escala), `_confusion_heatmap.png`, `_threshold_curves.png`.
 3. **`audit_thresholds.py`** — checa `check_target_far` **por grupo** (com `n_impostores_intra` de cada grupo) antes de calcular: se `target_far < ~3/n_impostores`, falha explicitamente (ou avisa com `--allow-unresolvable`) porque o alvo não é mensurável; reporta limiar, IC 95% do limiar e **FRR resultante**, e gera `_threshold_curves.png`.
 4. **`audit_1toN.py`** — reporta **FPIR** (fração de probes not-in-gallery com ≥1 candidato acima do limiar) e **FNIR** (fração de probes in-gallery sem o candidato correto acima do limiar) com IC Wilson 95%, mantém `rank1_accuracy_T0_R1_closed_set` claramente rotulado como **T=0/R=1** (investigação, sem limiar) e amplia `_run_info.txt`.
+5. **`gen_real_audit.py`** — gera os resultados reais das 4 combinações ArcFace/AuraFace × CPU/GPU sobre os `.bin` alinhados, com os 5 gráficos P0, CSVs/ICs e `RESULTADOS_AUDITORIA_REAL.MD` (detalhes na seção acima).
 
 ## Conceitos que precisam de explicação
 

@@ -47,7 +47,6 @@ data/cplfw/
 !data/verification/.gitkeep
 results/gallery.npz
 results/adapters/**
-results/fairness_audit/
 results/metrics.csv
 results/evaluation_*.csv
 results/evaluation_*.json

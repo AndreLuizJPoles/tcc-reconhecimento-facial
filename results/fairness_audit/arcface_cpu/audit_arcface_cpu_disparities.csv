@@ -1,0 +1,3 @@
+metric,max_group,min_group,fp_diff,fp_ratio,diff_ci_low,diff_ci_high,ratio_ci_low,ratio_ci_high,fn_diff,fn_ratio
+FP,calfw,lfw,0.028,2.4,0.018,0.054000000000000006,1.6203571428571428,6.2262499999999985,,
+FN,cplfw,lfw,,,0.058,0.09704999999999996,,,0.074,
