@@ -12,6 +12,8 @@ from src.models import FaceDetection
 from src.preprocessing import ImageLoadError, load_image
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+# Recorte já alinhado pelo gallery: não detectar de novo.
+ALIGNED_SHAPE = (112, 112)
 
 
 @dataclass
@@ -72,6 +74,19 @@ class FaceGallery:
             for image_path in image_paths:
                 try:
                     image = load_image(image_path)
+                    if image.shape[:2] == ALIGNED_SHAPE:
+                        # Recorte já alinhado pelo gallery: não detectar de novo.
+                        embedding = extractor.embed_aligned([image], flip=False)[0]
+                        records.append(
+                            GalleryRecord(
+                                identity=identity,
+                                image_path=str(image_path),
+                                embedding=np.asarray(embedding, dtype=np.float32),
+                                bbox=np.array([0, 0, 112, 112], dtype=np.float32),
+                                det_score=1.0,
+                            )
+                        )
+                        continue
                     detections = extractor.extract(image)
                 except (ImageLoadError, ValueError) as error:
                     skipped.append(f"{image_path}: {error}")

@@ -126,6 +126,8 @@ python -m src.main identify --model auraface --image consulta.jpg --index result
 
 Use índices separados por modelo (`gallery.npz` x `gallery_auraface.npz`): os embeddings de ArcFace e AuraFace não podem ser comparados entre si. Threshold padrão do `identify` é `0.5`; para AuraFace o valor provisório sugerido é `0.45`, sempre a recalibrar na validação.
 
+Recortes 112×112 gerados pelo `gallery` já estão alinhados: o `enroll` embute com `embed_aligned`, sem detectar de novo.
+
 Equivalente: `python main.py ...`.
 
 ## Gerador de galeria facial (interface Desktop)
