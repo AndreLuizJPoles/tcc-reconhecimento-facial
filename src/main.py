@@ -122,7 +122,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--face-index",
         type=int,
         default=None,
-        help="Índice do rosto na consulta quando houver mais de uma detecção.",
+        help=(
+            "Índice do rosto na consulta quando houver mais de uma detecção. "
+            "No AuraFace as faces saem da maior para a menor área da bbox "
+            "(índice 0 = maior rosto)."
+        ),
     )
     identify_parser.add_argument(
         "--threshold",
@@ -452,13 +456,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--det-size",
         type=int,
         default=640,
-        help="Lado do tamanho de entrada do detector YuNet (padrão: 640).",
+        help=(
+            "Lado da escala menor da detecção YuNet em múltiplas escalas "
+            "(padrão: 640)."
+        ),
     )
     gallery_parser.add_argument(
         "--max-side",
         type=int,
         default=1280,
-        help="Maior lado da imagem antes da detecção; 0 desativa (padrão: 1280).",
+        help=(
+            "Maior lado da escala maior da detecção YuNet; 0 usa a imagem "
+            "original (padrão: 1280)."
+        ),
     )
     gallery_parser.add_argument(
         "--retry-errors",

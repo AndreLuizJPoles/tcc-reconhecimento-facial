@@ -1,6 +1,7 @@
 """Núcleo headless do gerador de galerias faciais (100% offline).
 
-Detecta rostos com YuNet, alinha cada detecção para 112x112 BGR com o helper
+Detecta rostos com YuNet em múltiplas escalas (mesmo helper do AuraFace),
+alinha cada detecção na imagem original para 112x112 BGR com o helper
 de ``src.embedders.auraface`` e grava uma face por arquivo em
 ``<output>/<Identidade>/<Identidade>_0001.jpg``, compatível com
 ``FaceGallery.enroll``.
@@ -32,6 +33,7 @@ import cv2
 import numpy as np
 
 from src.embedders.auraface import DEFAULT_YUNET_PATH, _align_face
+from src.face_detection import DEFAULT_NMS_IOU, detect_yunet_multiscale
 from src.preprocessing import ImageLoadError, load_image
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -139,6 +141,7 @@ class GalleryJob:
         score_threshold: float = 0.8,
         det_size: tuple[int, int] = (640, 640),
         max_side: int = 1280,
+        nms_iou: float = DEFAULT_NMS_IOU,
         retry_errors: bool = False,
         log_callback: Callable[[str], None] | None = None,
     ) -> None:
@@ -148,6 +151,7 @@ class GalleryJob:
         self.score_threshold = float(score_threshold)
         self.det_size = (int(det_size[0]), int(det_size[1]))
         self.max_side = int(max_side)
+        self.nms_iou = float(nms_iou)
         self.retry_errors = bool(retry_errors)
         self.log_callback = log_callback
 
@@ -326,64 +330,40 @@ class GalleryJob:
             return self._detector
 
     def detect_image(self, path: str | Path) -> list[DetectedFace]:
-        """Detecta e alinha rostos de uma imagem, reescalando bbox/landmarks."""
+        """Detecta e alinha rostos de uma imagem nas coordenadas originais."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
         source = Path(path)
         image = load_image(source)
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
 
-        height, width = image.shape[:2]
-        scale = 1.0
-        if self.max_side > 0 and max(height, width) > self.max_side:
-            scale = self.max_side / float(max(height, width))
-            resized = cv2.resize(
-                image,
-                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
-                interpolation=cv2.INTER_AREA,
-            )
-        else:
-            resized = image
-
         detector = self._ensure_detector()
-        det_h, det_w = resized.shape[:2]
+        small_side = max(int(self.det_size[0]), int(self.det_size[1]))
         with self._detector_lock:
-            detector.setInputSize((det_w, det_h))
-            _, faces = detector.detect(resized)
-
-        if faces is None or len(faces) == 0:
-            return []
+            faces = detect_yunet_multiscale(
+                detector,
+                image,
+                small_side=small_side,
+                max_side=self.max_side,
+                score_threshold=self.score_threshold,
+                nms_iou=self.nms_iou,
+            )
 
         results: list[DetectedFace] = []
-        inv_scale = 1.0 / scale
         for face_index, face in enumerate(faces):
-            face = np.asarray(face, dtype=np.float32).ravel()
-            if face.size < 15:
-                continue
-            x, y, w, h = (float(value) for value in face[:4])
-            bbox = np.array(
-                [x * inv_scale, y * inv_scale, (x + w) * inv_scale, (y + h) * inv_scale],
-                dtype=np.float32,
-            )
-            kps = np.asarray(face[4:14], dtype=np.float32).reshape(5, 2) * inv_scale
-            score = float(face[-1])
             try:
-                aligned = _align_face(
-                    resized,
-                    kps * scale,
-                    np.array([x, y, x + w, y + h], dtype=np.float32),
-                )
+                aligned = _align_face(image, face.kps, face.bbox_xyxy)
             except ValueError:
                 continue
             results.append(
                 DetectedFace(
                     source_path=source,
                     face_index=face_index,
-                    bbox=tuple(float(value) for value in bbox),
-                    det_score=score,
+                    bbox=tuple(float(value) for value in face.bbox_xyxy),
+                    det_score=face.score,
                     aligned=aligned,
-                    kps=kps,
-                    scale=scale,
+                    kps=face.kps,
+                    scale=face.scale,
                 )
             )
         return results

@@ -122,6 +122,74 @@ def test_extract_returns_empty_without_faces(monkeypatch, tmp_path) -> None:
     assert extractor.extract(np.zeros((64, 64, 3), dtype=np.uint8)) == []
 
 
+def test_extract_uses_multiscale_and_sorts_by_area(monkeypatch, tmp_path) -> None:
+    small = np.array(
+        [10, 10, 20, 20, 14, 16, 24, 16, 20, 22, 15, 26, 25, 26, 0.99],
+        dtype=np.float32,
+    )
+    large = np.array(
+        [40, 30, 80, 90, 56, 57, 96, 57, 80, 75, 60, 100, 100, 100, 0.91],
+        dtype=np.float32,
+    )
+
+    class _ScaleAwareDetector:
+        def __init__(self) -> None:
+            self.sizes: list[tuple[int, int]] = []
+
+        def setInputSize(self, size):  # noqa: N802 - API do OpenCV
+            self.sizes.append(tuple(size))
+
+        def detect(self, image):
+            height, width = image.shape[:2]
+            scale_x = width / 1000.0
+            scale_y = height / 800.0
+            rows = []
+            for row in (small, large):
+                item = row.copy()
+                item[0] *= scale_x
+                item[2] *= scale_x
+                item[1] *= scale_y
+                item[3] *= scale_y
+                item[4:14:2] *= scale_x
+                item[5:14:2] *= scale_y
+                rows.append(item)
+            return 1, np.stack(rows)
+
+    aura, yunet = _touch_models(tmp_path)
+    session = _FakeSession(
+        np.arange(512, dtype=np.float32).reshape(1, -1), ["CPUExecutionProvider"]
+    )
+    detector = _ScaleAwareDetector()
+    monkeypatch.setattr(
+        "src.embedders.auraface.ort.InferenceSession",
+        lambda *args, **kwargs: session,
+    )
+    monkeypatch.setattr(
+        "src.embedders.auraface.cv2.FaceDetectorYN.create",
+        lambda *args, **kwargs: detector,
+    )
+    extractor = AuraFaceExtractor(
+        auraface_model_path=aura,
+        yunet_model_path=yunet,
+    )
+    detections = extractor.extract(np.full((800, 1000, 3), 128, dtype=np.uint8))
+
+    assert detector.sizes == [(640, 512), (1000, 800)]
+    assert len(detections) == 2
+    areas = [
+        float((det.bbox[2] - det.bbox[0]) * (det.bbox[3] - det.bbox[1]))
+        for det in detections
+    ]
+    assert areas[0] > areas[1]
+    assert detections[0].bbox.tolist() == pytest.approx([40.0, 30.0, 120.0, 120.0])
+
+
+def test_extract_default_score_threshold_matches_gallery(monkeypatch, tmp_path) -> None:
+    extractor, _, _ = _build(monkeypatch, tmp_path, faces=None)
+    assert extractor._score_threshold == pytest.approx(0.8)
+    assert extractor._max_side == 1280
+
+
 def test_embed_aligned_flip_sums_raw_then_normalizes(monkeypatch, tmp_path) -> None:
     base = np.zeros((1, 512), dtype=np.float32)
     base[0, 0] = 3.0
