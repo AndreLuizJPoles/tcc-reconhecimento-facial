@@ -138,13 +138,16 @@ def bootstrap_pairs_ci(
     seed: int = 42,
     impostor_mask: pd.Series | np.ndarray | None = None,
 ) -> Tuple[float, float]:
-    """IC por reamostragem de identidades do CSV, com reposicao (A2/B3/B5).
+    """IC por reamostragem com reposicao das unidades amostrais do CSV (A2/B3/B5).
 
     ``pairs_df`` deve ter ``identity1``, ``identity2``, ``label`` e
-    ``similarity``. Cada replicacao sorteia identidades com reposicao e repete
-    cada par tantas vezes quantas as identificacoes sorteadas as quais ele
-    pertence (sem descartar repeticoes com ``set()``); aplica
-    ``statistic_func(genuine_scores, impostor_scores)``. ``impostor_mask``
+    ``similarity``. Cada replicacao aplica ``statistic_func(genuine_scores,
+    impostor_scores)`` preservando as repeticoes dos sorteios (sem ``set()``):
+    par da mesma identidade (``identity1 == identity2``) e reamostrado por
+    sujeito (todos os pares da pessoa viajam juntos, ``id_counts[i1]``); par de
+    pessoas diferentes e reamostrado como unidade independente (``pair_counts``
+    de pares), evitando o IC estreito de ``counts[i1] + counts[i2]``.
+    ``impostor_mask``
     (alinhada a ``pairs_df.index``) restringe APENAS os impostores, mantendo
     genuinos de todos os pares amostrados. O ponto observado e calculado pelo
     chamador sobre todos os pares, nunca como media do IC. Devolve NaN se
@@ -180,16 +183,23 @@ def bootstrap_pairs_ci(
     labels = df["label"].to_numpy()
     scores = df["similarity"].to_numpy(dtype=float)
     rng = np.random.default_rng(seed)
+    same_pair = i1 == i2
     stats = []
     for _ in range(n_bootstrap):
-        counts = np.bincount(
+        id_counts = np.bincount(
             rng.integers(0, identities.size, size=identities.size),
             minlength=identities.size,
         )
-        # Cada par entra uma vez por identidade sorteada a que pertence;
-        # quando as duas pontas sao a mesma identidade, conta-se uma vez por
-        # sorteio dessa identidade, nao duas.
-        mult = np.where(i1 == i2, counts[i1], counts[i1] + counts[i2])
+        # Par da mesma pessoa: uma repeticao por sorteio da identidade.
+        # Par de pessoas diferentes: unidade independente, reamostrada por par
+        # (counts[i1] + counts[i2] manteria o par quando so uma pessoa sai,
+        # estreitando o IC; counts[i1] * counts[i2] super-amplia quando ha
+        # muitas identidades distintas).
+        pair_counts = np.bincount(
+            rng.integers(0, scores.size, size=scores.size),
+            minlength=scores.size,
+        )
+        mult = np.where(same_pair, id_counts[i1], pair_counts)
         keep = np.repeat(np.arange(scores.size), mult)
         if not keep.any():
             continue

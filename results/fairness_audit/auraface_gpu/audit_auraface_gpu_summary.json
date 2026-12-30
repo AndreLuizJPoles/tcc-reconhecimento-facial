@@ -8,7 +8,7 @@
   "threshold": 0.17747564613819122,
   "eer_global": 0.0572,
   "min_resolvable_far": 0.0011975752431599984,
-  "embed_seconds": 26.45555579988286,
+  "embed_seconds": 25.389739699894562,
   "metrics": {
     "agedb_30": {
       "FMR_intra": 0.046,
