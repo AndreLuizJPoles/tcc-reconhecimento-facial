@@ -33,7 +33,10 @@ class DemographicDataset:
 
         Amostragem genuína/impostora usa RNG com semente configurável (não segue
         a ordem do CSV). Retorna DataFrame com colunas:
-        path1, path2, label (1/0), group1, group2.
+        path1, path2, label (1/0), group1, group2, identity1, identity2.
+
+        ``identity1`` e ``identity2`` vêm da coluna ``identity`` do CSV e são
+        usadas no bootstrap por sujeito/identidade (A2).
 
         Regra de atribuição de grupo (RC9): pares genuínos têm group1 == group2.
         Pares impostores podem cruzar grupos e são atribuídos a AMBOS os grupos
@@ -69,6 +72,8 @@ class DemographicDataset:
                         "label": 1,
                         "group1": row_i["demographic_group"],
                         "group2": row_j["demographic_group"],
+                        "identity1": row_i["identity"],
+                        "identity2": row_j["identity"],
                     }
                 )
 
@@ -105,6 +110,8 @@ class DemographicDataset:
                     "label": 0,
                     "group1": row_i["demographic_group"],
                     "group2": row_j["demographic_group"],
+                    "identity1": row_i["identity"],
+                    "identity2": row_j["identity"],
                 }
             )
 

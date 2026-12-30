@@ -1,0 +1,2 @@
+metric,gini,mxog,geometric_mean,zero_policy,zero_replacement,n_zeros,n_groups,estimavel,reason,note
+FMR_intra,0.15483870967741953,1.3556928807301263,0.03540624921932833,next_detectable,,0,5,True,,

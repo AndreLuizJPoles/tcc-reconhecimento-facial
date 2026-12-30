@@ -1,0 +1,23 @@
+escopo: avaliacao TECNOLOGICA de pares estaticos 1:1 reais; NAO conforme ISO/IEC 19795-6:2012 nem 19795-10:2024
+grupo_tipo: condicao_de_verificacao_NAO_DEMOGRAFICA (benchmarks alinhados InsightFace)
+aviso: nao existe ground truth demografico auto-declarado nesta maquina; NAO inferir demografia da face (19795-10 5.2.1)
+model: auraface
+device_solicitado: gpu
+device_efetivo: cuda (CUDAExecutionProvider, CPUExecutionProvider)
+dados: lfw, cfp_fp, agedb_30, calfw, cplfw (500 genuinos + 500 impostores por benchmark)
+preprocessamento: faces ja alinhadas 112x112 dos .bin, sem detector
+n_pares: 5000
+n_impostores_intra_condicao: 2500
+seed: 42
+n_bootstrap: 300
+bootstrap_seed: 42
+label_provenance: nao_informada
+threshold_policy: unico_global
+threshold (EER global): 0.17747565
+EER global: 0.05720000
+target_far: 0.0001
+min_resolvable_far: 0.00119758
+embed_seconds: 26.46
+bootstrap_rule: identity1/identity2 dos pares reais; cada par tem imagens unicas (sem agrupamento de sujeito).
+disparidades FMR intra: {'max': 0.106, 'min': 0.028, 'max_group': 'calfw', 'min_group': 'cfp_fp', 'difference': 0.078, 'ratio': 3.7857142857142856, 'ratio_estimable': True, 'ratio_upper_bound': None}
+disparidades FNMR intra: {'max': 0.118, 'min': 0.004, 'max_group': 'cplfw', 'min_group': 'lfw', 'difference': 0.11399999999999999, 'ratio': 29.499999999999996, 'ratio_estimable': True, 'ratio_upper_bound': None}

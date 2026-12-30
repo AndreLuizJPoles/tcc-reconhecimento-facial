@@ -1,10 +1,16 @@
-﻿"""Teste 3: Thresholds necessários por grupo para um FAR alvo."""
+﻿"""Teste 3: Thresholds por grupo para um FAR alvo (conceitos ISO/IEC 19795-10:2024).
+
+Avaliação tecnológica de pares estáticos; falha explicitamente quando o alvo
+está abaixo da resolução estatística da amostra (~3/n_impostores).
+"""
 
 import argparse
+import platform
 import sys
 from pathlib import Path
 
-import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
 
@@ -21,6 +27,13 @@ from tests.fairness_audit.common import (
     pair_group_mask,
     pair_groups,
 )
+from tests.fairness_audit.metrics import (
+    bootstrap_pairs_ci,
+    check_target_far,
+    min_resolvable_far,
+    within_group_impostor_mask,
+)
+from tests.fairness_audit.fairness_plots import plot_threshold_curves
 from tests.fairness_audit.data_loader import DemographicDataset
 
 
@@ -36,8 +49,52 @@ def find_threshold_for_far(impostor_scores: np.ndarray, target_far: float) -> fl
     return float(sorted_scores[k - 1])
 
 
+def threshold_bootstrap_ci(
+    pairs_df: pd.DataFrame,
+    target_far: float,
+    within: pd.Series,
+    n_bootstrap: int = 500,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """IC do limiar reamostrando identidades do CSV (identity1/identity2)."""
+    def statistic(genuine: np.ndarray, impostor: np.ndarray) -> float:
+        # Somente impostores entram na calibracao do limiar; genuine e ignorado
+        # mas exigido pela assinatura de bootstrap_pairs_ci.
+        if impostor.size == 0:
+            raise ValueError("sem impostores intra-grupo na amostra")
+        return find_threshold_for_far(impostor, target_far)
+
+    return bootstrap_pairs_ci(
+        pairs_df,
+        statistic,
+        n_bootstrap=n_bootstrap,
+        alpha=alpha,
+        seed=seed,
+        impostor_mask=within.loc[pairs_df.index],
+    )
+
+
+def package_versions() -> str:
+    import matplotlib as mpl
+    import sklearn
+    items = {
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
+        "matplotlib": mpl.__version__,
+        "scikit-learn": sklearn.__version__,
+    }
+    try:
+        import seaborn as sns
+        items["seaborn"] = sns.__version__
+    except ImportError:
+        pass
+    return ", ".join(f"{k}={v}" for k, v in items.items())
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Thresholds por grupo com checagem de resolução estatística.")
     parser.add_argument("--csv", required=True)
     parser.add_argument("--base-dir", default=None)
     parser.add_argument("--target-far", type=float, default=1e-4)
@@ -49,7 +106,11 @@ def main():
         default="auto",
         help="cpu/cuda/auto para ambos os modelos.",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Semente da amostragem de pares")
+    parser.add_argument("--seed", type=int, default=42, help="Semente da amostragem de pares e bootstrap")
+    parser.add_argument("--n-bootstrap", type=int, default=500, help="Amostras bootstrap para IC do limiar")
+    parser.add_argument("--allow-unresolvable", action="store_true", help="Avisar em vez de falhar quando target_far < ~3/n")
+    parser.add_argument("--label-provenance", default="nao_informada", help="Origem declarada dos rótulos")
+    parser.add_argument("--threshold-policy", default="unico_global", help="Política de gestão de limiares")
     # Padrão: manter a detecção de maior confidence (det_score), desempate por área.
     multi_face_parser(parser, default="confidence")
     args = parser.parse_args()
@@ -72,47 +133,99 @@ def main():
         return
 
     comparator = FaceComparator()
-    pairs_df["similarity"] = [comparator.cosine_similarity(embeddings[r["path1"]], embeddings[r["path2"]]) for _, r in pairs_df.iterrows()]
+    pairs_df["similarity"] = [
+        comparator.cosine_similarity(embeddings[r["path1"]], embeddings[r["path2"]])
+        for _, r in pairs_df.iterrows()
+    ]
+    pairs_df["label"] = pairs_df["label"].astype(int)
+    within = within_group_impostor_mask(pairs_df)
+    n_imp_global = int(((pairs_df["label"] == 0) & within).sum())
+    min_far = min_resolvable_far(n_imp_global, alpha=0.05)
+
+    # Conferência global é informativa; a resolução que vale é a de cada grupo,
+    # pois os limiares são calibrados por grupo (PR 7).
+    resolution = check_target_far(args.target_far, n_imp_global, strict=False)
+    resolvable = bool(resolution["ok"])
+    if not resolvable:
+        print(f"AVISO global: target_far={args.target_far:g} abaixo da resolução (~{min_far:g} com n_impostores={n_imp_global}); "
+              "resultados apenas ilustrativos.")
+
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prefix = out.name
+    pairs_df[["group1", "group2", "identity1", "identity2", "label", "similarity"]].to_csv(
+        out.parent / f"{prefix}_scores.csv", index=False
+    )
 
     thresholds = {}
     for group in pair_groups(pairs_df):
-        impostor = pairs_df[pair_group_mask(pairs_df, group) & (pairs_df["label"] == 0)]["similarity"].values
-        if len(impostor) == 0:
+        subset = pairs_df[pair_group_mask(pairs_df, group)]
+        impostor = subset[(subset["label"] == 0) & within.loc[subset.index]]["similarity"].to_numpy()
+        genuine = subset[subset["label"] == 1]["similarity"].to_numpy()
+        if len(impostor) == 0 or len(genuine) == 0:
             continue
-        thresholds[group] = find_threshold_for_far(impostor, args.target_far)
+        group_min_far = min_resolvable_far(len(impostor), alpha=0.05)
+        group_resolution = check_target_far(
+            args.target_far, len(impostor), strict=not args.allow_unresolvable
+        )
+        if not group_resolution["ok"]:
+            print(f"AVISO grupo {group}: target_far={args.target_far:g} abaixo da resolução "
+                  f"(~{group_min_far:g} com n_impostores={len(impostor)}); resultados apenas ilustrativos.")
+        t = find_threshold_for_far(impostor, args.target_far)
+        frr = float(np.mean(genuine < t))
+        far_real = float(np.mean(impostor >= t))
+        low, high = threshold_bootstrap_ci(
+            subset, args.target_far, within, n_bootstrap=args.n_bootstrap, seed=args.seed
+        )
+        thresholds[group] = {
+            "group": group,
+            "threshold": t,
+            "threshold_ci_low": low,
+            "threshold_ci_high": high,
+            "frr_at_threshold": frr,
+            "far_at_threshold": far_real,
+            "n_genuine": len(genuine),
+            "n_impostores_intra": len(impostor),
+            "min_resolvable_far": group_min_far,
+            "target_far_resolvavel": bool(group_resolution["ok"]),
+            "device": device_info,
+            "multi_face_policy": args.multi_face_policy,
+        }
 
     if not thresholds:
         print("Sem dados de impostores.")
         return
 
-    print(f"Thresholds para FAR <= {args.target_far}:")
-    for g, t in thresholds.items():
-        print(f"  {g}: {t:.4f}")
+    df_thr = pd.DataFrame(list(thresholds.values()))
+    print(f"Thresholds para FAR <= {args.target_far} (resolução ~{min_far:g}):")
+    print(df_thr[["group", "threshold", "frr_at_threshold", "threshold_ci_low", "threshold_ci_high"]])
+    df_thr.to_csv(out.parent / f"{prefix}_thresholds.csv", index=False)
 
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        [
-            {"group": g, "threshold": t, "device": device_info, "multi_face_policy": args.multi_face_policy}
-            for g, t in thresholds.items()
-        ]
-    ).to_csv(out.parent / f"{out.name}_thresholds.csv", index=False)
-    with open(out.parent / f"{out.name}_run_info.txt", "w", encoding="utf-8") as f:
+    with open(out.parent / f"{prefix}_run_info.txt", "w", encoding="utf-8") as f:
+        f.write("escopo: avaliacao tecnologica de pares estaticos offline; NAO conforme ISO/IEC 19795-6:2012 nem 19795-10:2024\n")
         f.write(f"model: {args.model}\ndevice: {device_info}\ntarget_far: {args.target_far}\n")
         f.write(f"multi_face_policy: {args.multi_face_policy}\nextract_stats: {extract_stats}\n")
-        f.write("impostor_group_rule: impostores cruzados atribuídos a group1 e group2 (RC9)\n")
+        f.write(f"seed: {args.seed}\nn_bootstrap: {args.n_bootstrap}\n")
+        f.write(f"label_provenance: {args.label_provenance}\nthreshold_policy: {args.threshold_policy}\n")
+        f.write(f"n_pares: {len(pairs_df)}\nn_impostores_intra_grupo: {n_imp_global}\n")
+        f.write(f"min_resolvable_far: {min_far}\nupper_95_bound_at_zero: {min_far}\n")
+        f.write(f"target_far_resolvavel_global: {resolvable}\nallow_unresolvable: {args.allow_unresolvable}\n")
+        f.write(f"check_target_far_global: {resolution}\n")
+        f.write("check_target_far_rule: resolucao verificada por grupo (n_impostores_intra de cada grupo)\n")
+        f.write("impostor_group_rule: apenas pares intra-grupo para calibrar FMR (correcao RC9)\n")
+        f.write(f"versoes: {package_versions()}\n")
 
-    plt.figure(figsize=(8, 5))
-    plt.bar(thresholds.keys(), thresholds.values())
-    plt.axhline(y=np.mean(list(thresholds.values())), color="r", linestyle="--", label="Média")
-    plt.title(f"Threshold para FAR <= {args.target_far}")
-    plt.ylabel("Threshold")
-    plt.xticks(rotation=45)
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(out.parent / f"{out.name}_barplot.png")
-    plt.close()
-    print(f"Gráfico salvo em {out.parent / (out.name + '_barplot.png')}")
+    threshold_frame = pd.concat(
+        [pairs_df[pairs_df["label"] == 1], pairs_df[within & (pairs_df["label"] == 0)]]
+    )
+    plot_threshold_curves(
+        threshold_frame[["group1", "group2", "label", "similarity"]],
+        args.target_far,
+        n_imp_global,
+        out.parent / f"{prefix}_threshold_curves.png",
+        title=f"FAR/FRR vs limiar (alvo {args.target_far:g}, resolucao ~{min_far:g})",
+    )
+    print(f"Relatório salvo em {out.parent / (prefix + '_*')}")
 
 
 if __name__ == "__main__":
