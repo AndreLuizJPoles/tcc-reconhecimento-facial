@@ -128,6 +128,27 @@ Use índices separados por modelo (`gallery.npz` x `gallery_auraface.npz`): os e
 
 Equivalente: `python main.py ...`.
 
+## Gerador de galeria facial (interface Desktop)
+
+Ferramenta **local de organização** para montar a galeria 1:N a partir de uma pasta de fotos, com interface Desktop visual e interativa. **100% offline**: usa apenas o detector YuNet local (`Models/face_detection_yunet_2023mar.onnx`, MIT), sem baixar datasets, imagens ou pesos, e sem campos demográficos (somente Nome e Sobrenome).
+
+**Não conforme** à ISO/IEC 19795-6:2012 nem à ISO/IEC 19795-10:2024; **não é** relatório público de impacto nem avaliação de fairness. Serve só para revisar detecções e organizar recortes por identidade.
+
+```bash
+python -m src.main gallery --input diretorio_de_exemplo/all --output data/gallery
+```
+
+Ao abrir a janela, cada foto aparece com os retângulos dos rostos detectados. Clique nos rostos para selecioná-los (ou use o Photo Stack, que expande em grade ao passar o mouse), confira o preview do recorte alinhado com `bbox` e `det_score`, e só então clique em **Confirmar identidade** para gravar. Nada é salvo automaticamente na detecção.
+
+- **Formato do nome:** `Nome_Sobrenome` ou `Nome_Sobrenome_Sobrenome` (2 ou 3 partes; letras com acento, hífen ou apóstrofo). A normalização transforma espaços em `_` e rejeita entradas inválidas.
+- **Saída por identidade:** recortes alinhados 112×112 BGR salvos como JPEG em `<output>/<Identidade>/<Identidade>_0001.jpg`, uma face por arquivo (exigência do `FaceGallery.enroll`). Nenhum arquivo é sobrescrito; colisões de nome normalizado ou SHA-256 duplicado entre identidades são bloqueadas com aviso claro.
+- **Retomada:** `gallery_manifest.json` registra o status de cada imagem (`detected`, `no_face`, `error`, `ignored`). Uma nova execução pula o que já foi processado; `gallery_builder.log` e o painel de logs expansível guardam erros e fotos sem rosto com timestamp.
+- **Opções úteis:**
+  - `--headless`: roda a detecção sem abrir a janela (sem atribuição de identidades, que é manual).
+  - `--score-threshold 0.8`: confiança mínima do YuNet para aceitar uma detecção.
+  - `--det-size 640`, `--max-side 1280`: tamanho de entrada do detector e lado máximo antes da detecção.
+  - `--retry-errors`: reprocessa imagens marcadas como `error` no manifesto.
+
 ## LFW, treino do adaptador e avaliação
 
 ```bash

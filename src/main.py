@@ -1,4 +1,4 @@
-"""CLI: enroll, identify, prepare-lfw, train-adapter, evaluate, verify, plot-comparison."""
+"""CLI: enroll, identify, gallery, prepare-lfw, train-adapter, evaluate, verify, plot-comparison."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from src.finetuning import (
     train_linear_adapter,
 )
 from src.gallery import FaceGallery
+from src.gallery_builder import GalleryJob
 from src.metrics import (
     append_metrics_table_row,
     calibrate_threshold,
@@ -427,6 +428,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Baixa ou extrai de novo mesmo se o .bin já existir.",
     )
 
+    gallery_parser = subparsers.add_parser(
+        "gallery",
+        help="Gera galeria facial com detecção YuNet (interface Desktop ou --headless).",
+    )
+    gallery_parser.add_argument(
+        "--input",
+        required=True,
+        help="Pasta com as imagens de exemplo (varredura recursiva).",
+    )
+    gallery_parser.add_argument(
+        "--output",
+        default=str(DEFAULT_GALLERY_DIR),
+        help="Pasta da galeria gerada (padrão: data/gallery).",
+    )
+    gallery_parser.add_argument(
+        "--score-threshold",
+        type=float,
+        default=0.8,
+        help="Confiança mínima do YuNet para aceitar uma detecção (padrão: 0.8).",
+    )
+    gallery_parser.add_argument(
+        "--det-size",
+        type=int,
+        default=640,
+        help="Lado do tamanho de entrada do detector YuNet (padrão: 640).",
+    )
+    gallery_parser.add_argument(
+        "--max-side",
+        type=int,
+        default=1280,
+        help="Maior lado da imagem antes da detecção; 0 desativa (padrão: 1280).",
+    )
+    gallery_parser.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="Reprocessa imagens marcadas como erro no manifesto.",
+    )
+    gallery_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Processa todas as imagens pendentes sem abrir a interface Desktop.",
+    )
+
     return parser.parse_args(argv)
 
 
@@ -610,6 +654,50 @@ def run_identify(
     )
     print(f"Figura salva em: {figure_path}")
     return payload
+
+
+def run_gallery(
+    argv: list[str] | None = None,
+    job: GalleryJob | None = None,
+) -> dict:
+    """Constrói a galeria em modo headless ou abre a interface Desktop."""
+    args = parse_args(argv)
+    if args.command != "gallery":
+        raise ValueError("Comando esperado: gallery")
+
+    if job is None:
+        job = GalleryJob(
+            input_dir=args.input,
+            output_dir=args.output,
+            score_threshold=args.score_threshold,
+            det_size=(args.det_size, args.det_size),
+            max_side=args.max_side,
+            retry_errors=args.retry_errors,
+        )
+
+    if args.headless:
+        for path in job.iter_new_images():
+            try:
+                faces = job.detect_image(path)
+            except (ImageLoadError, ValueError, FileNotFoundError, OSError) as error:
+                job.record_result(path, [], error=error)
+            else:
+                job.record_result(path, faces)
+
+        stats = job.stats()
+        print(f"Entrada: {job.input_dir} | galeria: {job.output_dir}")
+        print(
+            f"Processadas: {stats['processed']}/{stats['total']} | "
+            f"com rosto: {stats['with_face']} | sem rosto: {stats['no_face']} | "
+            f"erros: {stats['errors']}"
+        )
+        print(f"Manifesto: {job.manifest_path}")
+        return {"stats": stats, "manifest": str(job.manifest_path)}
+
+    from src.gallery_ui import launch_gallery
+
+    launch_gallery(job)
+    return {"launched_ui": True, "manifest": str(job.manifest_path)}
 
 
 def run_prepare_lfw(argv: list[str] | None = None) -> dict:
@@ -1089,6 +1177,8 @@ def run(
         return run_enroll(argv, extractor=extractor)
     if args.command == "identify":
         return run_identify(argv, extractor=extractor)
+    if args.command == "gallery":
+        return run_gallery(argv)
     if args.command == "prepare-lfw":
         return run_prepare_lfw(argv)
     if args.command == "prepare-dataset":
