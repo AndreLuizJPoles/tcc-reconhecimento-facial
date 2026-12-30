@@ -981,3 +981,67 @@ def test_threshold_resolution_checked_per_group() -> None:
     assert "len(impostor)" in src
     assert "target_far_resolvavel" in src
 
+
+def test_bootstrap_different_person_pairs_matches_pair_resampling() -> None:
+    """PR 7 comentários 5089828768/5089828783: par de pessoas distintas não soma sorteios."""
+    from types import SimpleNamespace
+    from tests.fairness_audit.audit_demographic import subject_pool_ci
+
+    bootstrap_pairs_ci = _require("bootstrap_pairs_ci")
+    pairs = pd.DataFrame([
+        {"identity1": f"a{i}", "identity2": f"b{i}", "similarity": 1.0 if i < 30 else 0.0}
+        for i in range(60)
+    ])
+    statistic = lambda arr: float(np.mean(arr >= 0.5))
+    low, high = subject_pool_ci(pairs, statistic, n_bootstrap=400, alpha=0.05, seed=1)
+    rng = np.random.default_rng(1)
+    scores = pairs["similarity"].to_numpy(dtype=float)
+    ref = [statistic(scores[rng.integers(0, len(scores), size=len(scores))]) for _ in range(400)]
+    ref_low, ref_high = np.percentile(ref, [2.5, 97.5])
+    assert (low, high) == pytest.approx((ref_low, ref_high), abs=0.03)
+    # counts[i1] + counts[i2] produzia ~ [0.408, 0.583]; a referência é ~ [0.367, 0.633].
+    assert low < 0.40 and high > 0.60
+
+    # bootstrap_pairs_ci usa a mesma regra para impostores de pessoas distintas.
+    mixed = pd.concat([
+        pd.DataFrame([
+            {"identity1": f"g{i}", "identity2": f"g{i}", "label": 1, "similarity": 1.0}
+            for i in range(10)
+        ]),
+        pairs.assign(label=0),
+    ], ignore_index=True)
+    low2, high2 = bootstrap_pairs_ci(
+        mixed, lambda g, im: statistic(im), n_bootstrap=400, alpha=0.05, seed=1
+    )
+    assert low2 < 0.40 and high2 > 0.60
+
+
+def test_gen_real_audit_pairs_use_pair_index_as_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR 7 comentário 5089828788: bootstrap de pares completos nos benchmarks .bin."""
+    from types import SimpleNamespace
+
+    gen_real = _load("gen_real_audit")
+    root = tmp_path / "repo"
+    (root / "data" / "verification").mkdir(parents=True)
+    (root / "data" / "verification" / "lfw.bin").write_bytes(b"")
+    monkeypatch.setattr(gen_real, "ROOT", root)
+    fake = SimpleNamespace(
+        images=np.zeros((10, 112, 112, 3), dtype=np.uint8),
+        issame=[True, True, False, False, False],
+    )
+    monkeypatch.setattr(gen_real, "load_aligned_bin", lambda _path: fake)
+    pairs, images, pair_images = gen_real.build_real_pairs(["lfw"], n_genuine=2, n_impostor=3)
+    assert len(pairs) == 5 and len(images) == 10
+    assert (pairs["identity1"] == pairs["identity2"]).all()
+    assert pairs["identity1"].nunique() == 5
+    assert pairs["label"].tolist() == [1, 1, 0, 0, 0]
+    assert all(pair_images[pid] == (f"{pid}_a", f"{pid}_b") for pid in pairs["identity1"])
+    assert all(a in images and b in images for a, b in pair_images.values())
+
+
+def test_gen_real_audit_md_reports_bootstrap_seed() -> None:
+    """Resourcer CICLO 3: texto do bootstrap usa bootstrap_seed, nao seed de amostragem."""
+    src = Path(_load("gen_real_audit").__file__).read_text(encoding="utf-8")
+    assert "`seed={args.bootstrap_seed}`" in src
+    assert "IC 95% por bootstrap (`n_bootstrap={args.n_bootstrap}`, `seed={args.bootstrap_seed}`)" in src
+

@@ -14,9 +14,9 @@
 - **Dados:** 5 benchmarks 1:1 já alinhados em 112×112 (`data/verification/<benchmark>.bin`, formato `(bins, issame_list)`).
   - Amostragem determinística (`seed=42`): **2500 pares genuínos** + **2500 pares impostores intra-benchmark** = **5000 pares** (1000 pares por benchmark), **10000 imagens** únicas.
   - Similaridade: produto interno entre embeddings L2 normalizados (equivalente à similaridade de cosseno); **`flip=False`** em ambos os modelos; sem detector (faces já alinhadas).
-  - Cada par tem `identity1`/`identity2` próprios (um par por imagem), de modo que o bootstrap por identidade equivale ao bootstrap por par sem reutilização oculta de imagem.
+  - Os `.bin` não trazem identidade de sujeito, então `identity1 = identity2 = <benchmark>_p<pair_idx>` identifica cada par como unidade amostral: o bootstrap por identidade equivale a reamostrar **pares completos** com reposição, preservando as duas imagens do par (PR 7).
 - **Limiar único global:** o EER global calculado sobre todos os pares daquela combinação modelo/dispositivo; política declarada em `_run_info.txt` (`threshold_policy: unico_global`).
-- **Incerteza:** IC 95% por bootstrap (`n_bootstrap=300`, `seed=42`) reamostrando `identity1`/`identity2` dos pares, mais intervalo de Wilson (1, n) para taxas zero em FMR/FN; `alpha=0.05`.
+- **Incerteza:** IC 95% por bootstrap (`n_bootstrap=300`, `seed=42`) reamostrando os pares completos via `identity1`/`identity2`, mais intervalo de Wilson (1, n) para taxas zero em FMR/FN; `alpha=0.05`.
 - **Resolução estatística (A8):** com `n_impostores_intra=2500`, a menor taxa empiricamente observável é `1/n = 4.00e-04` e o limite superior de 95% com 0 erros é `min_resolvable_far = 1 − 0.05^(1/n) = 1.20e-03` (`≈ 3/n = 1.20e-03`). O alvo de referência `target_far=0.0001` está **abaixo da resolução da amostra e não é estimável** quando menor que `min_resolvable_far`; a curva `_threshold_curves.png` mostra explicitamente essa faixa e o `_run_info.txt` registra `min_resolvable_far`.
 
 ### ⚠️ Sobre "grupos": não há rótulos demográficos nesta máquina
@@ -86,10 +86,10 @@ Todos os PNGs são gerados a 300 DPI por `tests/fairness_audit/fairness_plots.py
 
 | Modelo / dispositivo | Provider efetivo | Limiar (EER global) | EER global | FMR intra (global) | FNMR intra (global) | Espalhamento FMR (pp) | Razão FMR máx/mín | Espalhamento FNMR (pp) | Razão FNMR máx/mín | Tempo embedding |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ArcFace / CPU | `cpu (CPUExecutionProvider)` | 0.1219 | 3.720% | 3.720% | 3.680% | 2.800 | 2.40 | 7.400 | não estimável | 431.1 s |
-| ArcFace / GPU | `cuda (CUDAExecutionProvider, CPUExecutionProvider)` | 0.1221 | 3.680% | 3.680% | 3.680% | 2.600 | 2.30 | 7.400 | não estimável | 16.1 s |
-| AuraFace / CPU | `cpu (CPUExecutionProvider)` | 0.1775 | 5.680% | 5.680% | 5.800% | 7.800 | 3.79 | 11.400 | 29.50 | 537.1 s |
-| AuraFace / GPU | `cuda (CUDAExecutionProvider, CPUExecutionProvider)` | 0.1775 | 5.720% | 5.720% | 5.800% | 7.800 | 3.79 | 11.400 | 29.50 | 26.5 s |
+| ArcFace / CPU | `cpu (CPUExecutionProvider)` | 0.1219 | 3.720% | 3.720% | 3.680% | 2.800 | 2.40 | 7.400 | não estimável | 327.9 s |
+| ArcFace / GPU | `cuda (CUDAExecutionProvider, CPUExecutionProvider)` | 0.1221 | 3.680% | 3.680% | 3.680% | 2.600 | 2.30 | 7.400 | não estimável | 15.3 s |
+| AuraFace / CPU | `cpu (CPUExecutionProvider)` | 0.1775 | 5.680% | 5.680% | 5.800% | 7.800 | 3.79 | 11.400 | 29.50 | 596.5 s |
+| AuraFace / GPU | `cuda (CUDAExecutionProvider, CPUExecutionProvider)` | 0.1775 | 5.720% | 5.720% | 5.800% | 7.800 | 3.79 | 11.400 | 29.50 | 25.4 s |
 
 ### 4.2 FMR intra-condição no limiar único (EER global)
 
@@ -266,6 +266,7 @@ Cada pasta `results/fairness_audit/<modelo>_<device>/` contém:
 - `audit_auraface_gpu_scores.csv`
 - `audit_auraface_gpu_summary.json`
 - `audit_auraface_gpu_threshold_curves.png`
+
 
 ### Reprodutibilidade
 

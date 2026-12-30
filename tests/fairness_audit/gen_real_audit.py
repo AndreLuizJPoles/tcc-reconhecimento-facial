@@ -192,10 +192,11 @@ def build_real_pairs(
     benchmarks: list[str],
     n_genuine: int,
     n_impostor: int,
-) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    """Monta pares reais dos .bin e devolve (pairs_df, imagens_alinhadas_por_id)."""
+) -> tuple[pd.DataFrame, dict[str, np.ndarray], dict[str, tuple[str, str]]]:
+    """Monta pares reais dos .bin e devolve (pairs_df, imagens_por_id, imagens_do_par)."""
     rows = []
     images: dict[str, np.ndarray] = {}
+    pair_images: dict[str, tuple[str, str]] = {}
     for bench in benchmarks:
         bin_path = ROOT / "data" / "verification" / f"{bench}.bin"
         if not bin_path.is_file():
@@ -210,17 +211,22 @@ def build_real_pairs(
         for pair_idx, i in enumerate(sorted(gen_idx + imp_idx)):
             left = f"{bench}_p{pair_idx:04d}_a"
             right = f"{bench}_p{pair_idx:04d}_b"
+            pair_id = f"{bench}_p{pair_idx:04d}"
             images[left] = ds.images[2 * i]
             images[right] = ds.images[2 * i + 1]
+            pair_images[pair_id] = (left, right)
             rows.append({
                 "group1": bench,
                 "group2": bench,
-                "identity1": left,
-                "identity2": right,
+                # Os .bin nao trazem identidade de sujeito: o indice do par e a
+                # unidade amostral. identity1 == identity2 faz o bootstrap por
+                # identidade equivaler ao bootstrap de pares completos (PR 7).
+                "identity1": pair_id,
+                "identity2": pair_id,
                 "label": int(bool(ds.issame[i])),
                 "similarity": float("nan"),
             })
-    return pd.DataFrame(rows), images
+    return pd.DataFrame(rows), images, pair_images
 
 
 def embed_all(extractor, images: dict[str, np.ndarray], batch_size: int) -> dict[str, np.ndarray]:
@@ -241,6 +247,7 @@ def run_combo(
     device: str,
     pairs_base: pd.DataFrame,
     images: dict[str, np.ndarray],
+    pair_images: dict[str, tuple[str, str]],
     args: argparse.Namespace,
     out_root: Path,
 ) -> dict:
@@ -257,7 +264,7 @@ def run_combo(
 
     pairs_df = pairs_base.copy()
     pairs_df["similarity"] = [
-        float(np.dot(embeddings[r["identity1"]], embeddings[r["identity2"]]))
+        float(np.dot(*(embeddings[k] for k in pair_images[r["identity1"]])))
         for _, r in pairs_df.iterrows()
     ]
     pairs_df["label"] = pairs_df["label"].astype(int)
@@ -524,7 +531,7 @@ def run_combo(
         f.write(f"threshold (EER global): {threshold:.8f}\nEER global: {eer_global:.8f}\n")
         f.write(f"target_far: {args.target_far}\nmin_resolvable_far: {min_far:.8f}\n")
         f.write(f"embed_seconds: {embed_seconds:.2f}\n")
-        f.write("bootstrap_rule: identity1/identity2 dos pares reais; cada par tem imagens unicas (sem agrupamento de sujeito).\n")
+        f.write("bootstrap_rule: identity1 = identity2 = indice do par (benchmarks nao trazem identidade de sujeito); bootstrap por identidade equivale a reamostrar pares completos.\n")
         f.write(f"disparidades FMR intra: {far_disp}\n")
         f.write(f"disparidades FNMR intra: {frr_disp}\n")
         for note in eq_notes:
@@ -686,9 +693,9 @@ def write_report_md(out_root: Path, summaries: dict, args: argparse.Namespace) -
 - **Dados:** {len(args.benchmarks)} benchmarks 1:1 já alinhados em 112×112 (`data/verification/<benchmark>.bin`, formato `(bins, issame_list)`).
   - Amostragem determinística (`seed={args.seed}`): **{n_gen} pares genuínos** + **{n_imp} pares impostores intra-benchmark** = **{n_pairs} pares** ({n_per_bench} pares por benchmark), **{2 * n_pairs} imagens** únicas.
   - Similaridade: produto interno entre embeddings L2 normalizados (equivalente à similaridade de cosseno); **`flip=False`** em ambos os modelos; sem detector (faces já alinhadas).
-  - Cada par tem `identity1`/`identity2` próprios (um par por imagem), de modo que o bootstrap por identidade equivale ao bootstrap por par sem reutilização oculta de imagem.
+  - Os `.bin` não trazem identidade de sujeito, então `identity1 = identity2 = <benchmark>_p<pair_idx>` identifica cada par como unidade amostral: o bootstrap por identidade equivale a reamostrar **pares completos** com reposição, preservando as duas imagens do par (PR 7).
 - **Limiar único global:** o EER global calculado sobre todos os pares daquela combinação modelo/dispositivo; política declarada em `_run_info.txt` (`threshold_policy: unico_global`).
-- **Incerteza:** IC 95% por bootstrap (`n_bootstrap={args.n_bootstrap}`, `seed={args.seed}`) reamostrando `identity1`/`identity2` dos pares, mais intervalo de Wilson (1, n) para taxas zero em FMR/FN; `alpha=0.05`.
+- **Incerteza:** IC 95% por bootstrap (`n_bootstrap={args.n_bootstrap}`, `seed={args.bootstrap_seed}`) reamostrando os pares completos via `identity1`/`identity2`, mais intervalo de Wilson (1, n) para taxas zero em FMR/FN; `alpha=0.05`.
 - **Resolução estatística (A8):** com `n_impostores_intra={n_imp}`, a menor taxa empiricamente observável é `1/n = {1/n_imp:.2e}` e o limite superior de 95% com 0 erros é `min_resolvable_far = 1 − 0.05^(1/n) = {min_far:.2e}` (`≈ 3/n = {3/n_imp:.2e}`). O alvo de referência `target_far={args.target_far}` está **abaixo da resolução da amostra e não é estimável** quando menor que `min_resolvable_far`; a curva `_threshold_curves.png` mostra explicitamente essa faixa e o `_run_info.txt` registra `min_resolvable_far`.
 
 ### ⚠️ Sobre "grupos": não há rótulos demográficos nesta máquina
@@ -735,7 +742,7 @@ Todos os PNGs são gerados a 300 DPI por `tests/fairness_audit/fairness_plots.py
 
 3. **`*_forest_ci.png` — forest plot de taxas e disparidades com IC 95%**
    - Painéis separados: **esquerda** = taxas (`FMR_intra`, `FNMR_intra`, `EER_intra` por condição) e diferenças FPD/FND, com referência neutra `0`; **direita** = razões máx/mín, com referência neutra `1`. Razão não estimável (denominador 0) aparece como tal, nunca `∞` nem ponto inventado.
-   - ICs por bootstrap de pares (`seed={args.seed}`, `n_bootstrap={args.n_bootstrap}`) e Wilson para taxas zero; `n` anotado por linha.
+   - ICs por bootstrap de pares (`seed={args.bootstrap_seed}`, `n_bootstrap={args.n_bootstrap}`) e Wilson para taxas zero; `n` anotado por linha.
    - **Ressalva:** ICs largos refletem o tamanho amostral de {n_per_bench} pares/condição; sobreposição de ICs não é teste formal de equivalência.
 
 4. **`*_confusion_heatmap.png` — matriz `group1 × group2` de FMR**
@@ -880,7 +887,7 @@ def main() -> None:
     preload_cuda_dlls()
 
     t0 = time.perf_counter()
-    pairs_base, images = build_real_pairs(
+    pairs_base, images, pair_images = build_real_pairs(
         args.benchmarks, args.n_genuine_per_bench, args.n_impostor_per_bench
     )
     print(
@@ -893,7 +900,7 @@ def main() -> None:
     for model in args.models:
         for device in args.devices:
             key = f"{model}_{device}"
-            summaries[key] = run_combo(model, device, pairs_base, images, args, out_root)
+            summaries[key] = run_combo(model, device, pairs_base, images, pair_images, args, out_root)
 
     with open(out_root / "resultados_reais_summary.json", "w", encoding="utf-8") as f:
         json.dump(summaries, f, indent=2, ensure_ascii=False)

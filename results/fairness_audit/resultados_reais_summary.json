@@ -9,7 +9,7 @@
     "threshold": 0.12192758172750473,
     "eer_global": 0.0372,
     "min_resolvable_far": 0.0011975752431599984,
-    "embed_seconds": 431.09947110014036,
+    "embed_seconds": 327.89943580003455,
     "metrics": {
       "agedb_30": {
         "FMR_intra": 0.046,
@@ -123,7 +123,7 @@
     "threshold": 0.12210991233587265,
     "eer_global": 0.0368,
     "min_resolvable_far": 0.0011975752431599984,
-    "embed_seconds": 16.148345799883828,
+    "embed_seconds": 15.310879500117153,
     "metrics": {
       "agedb_30": {
         "FMR_intra": 0.046,
@@ -237,7 +237,7 @@
     "threshold": 0.17751574516296387,
     "eer_global": 0.0568,
     "min_resolvable_far": 0.0011975752431599984,
-    "embed_seconds": 537.1061430999544,
+    "embed_seconds": 596.4588015000336,
     "metrics": {
       "agedb_30": {
         "FMR_intra": 0.046,
@@ -351,7 +351,7 @@
     "threshold": 0.17747564613819122,
     "eer_global": 0.0572,
     "min_resolvable_far": 0.0011975752431599984,
-    "embed_seconds": 26.45555579988286,
+    "embed_seconds": 25.389739699894562,
     "metrics": {
       "agedb_30": {
         "FMR_intra": 0.046,

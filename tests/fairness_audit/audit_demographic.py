@@ -67,7 +67,8 @@ def subject_pool_ci(
     amostra e misturá-los seria estatisticamente incorreto (B1). Aqui as
     identidades amostradas vêm exclusivamente de ``identity1``/``identity2`` do
     CSV, nunca de prefixo de nome de arquivo nem de scores soltos (A2/B3).
-    As repeticoes dos sorteios de identidade sao preservadas (PR 7).
+    As repeticoes dos sorteios sao preservadas (PR 7): par de mesma identidade
+    segue o sorteio da pessoa; par de pessoas diferentes e reamostrado por par.
     """
     required = {"identity1", "identity2", "similarity"}
     if not required.issubset(set(pairs_df.columns)):
@@ -85,13 +86,21 @@ def subject_pool_ci(
     i2 = df["identity2"].map(id_to_idx).to_numpy(dtype=int)
     scores = df["similarity"].to_numpy(dtype=float)
     rng = np.random.default_rng(seed)
+    same_pair = i1 == i2
     stats = []
     for _ in range(n_bootstrap):
-        counts = np.bincount(
+        id_counts = np.bincount(
             rng.integers(0, identities.size, size=identities.size),
             minlength=identities.size,
         )
-        mult = np.where(i1 == i2, counts[i1], counts[i1] + counts[i2])
+        # Mesma regra de metrics.bootstrap_pairs_ci: sujeito para par de uma
+        # pessoa, unidade de par para duas pessoas distintas (sem somar
+        # sorteios, que deixaria o IC estreito demais).
+        pair_counts = np.bincount(
+            rng.integers(0, scores.size, size=scores.size),
+            minlength=scores.size,
+        )
+        mult = np.where(same_pair, id_counts[i1], pair_counts)
         keep = np.repeat(np.arange(scores.size), mult)
         if not keep.any():
             continue

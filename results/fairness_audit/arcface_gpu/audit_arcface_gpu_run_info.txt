@@ -17,7 +17,7 @@ threshold (EER global): 0.12210991
 EER global: 0.03680000
 target_far: 0.0001
 min_resolvable_far: 0.00119758
-embed_seconds: 16.15
-bootstrap_rule: identity1/identity2 dos pares reais; cada par tem imagens unicas (sem agrupamento de sujeito).
+embed_seconds: 15.31
+bootstrap_rule: identity1 = identity2 = indice do par (benchmarks nao trazem identidade de sujeito); bootstrap por identidade equivale a reamostrar pares completos.
 disparidades FMR intra: {'max': 0.046, 'min': 0.02, 'max_group': 'agedb_30', 'min_group': 'lfw', 'difference': 0.026, 'ratio': 2.3, 'ratio_estimable': True, 'ratio_upper_bound': None}
 disparidades FNMR intra: {'max': 0.074, 'min': 0.0, 'max_group': 'cplfw', 'min_group': 'lfw', 'difference': 0.074, 'ratio': None, 'ratio_estimable': False, 'ratio_upper_bound': None}
