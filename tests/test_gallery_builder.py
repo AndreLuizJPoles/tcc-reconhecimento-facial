@@ -42,19 +42,48 @@ def _face(
 class _FakeDetector:
     """Implementa a API de cv2.FaceDetectorYN usada por GalleryJob."""
 
-    def __init__(self, rows: np.ndarray | None = None) -> None:
+    def __init__(
+        self,
+        rows: np.ndarray | None = None,
+        original_size: tuple[int, int] | None = None,
+    ) -> None:
         self.rows = rows
+        self.original_size = original_size
         self.input_size: tuple[int, int] | None = None
+        self.input_sizes: list[tuple[int, int]] = []
 
     def setInputSize(self, size: tuple[int, int]) -> None:  # noqa: N802 - API OpenCV
-        self.input_size = size
+        self.input_size = (int(size[0]), int(size[1]))
+        self.input_sizes.append(self.input_size)
 
     def detect(self, image: np.ndarray) -> tuple[float, np.ndarray | None]:
-        return 0.0, self.rows
+        if self.rows is None:
+            return 0.0, None
+        if self.original_size is None:
+            return 0.0, self.rows
+        height, width = image.shape[:2]
+        orig_w, orig_h = self.original_size
+        scale_x = width / float(orig_w)
+        scale_y = height / float(orig_h)
+        scaled = []
+        for row in np.asarray(self.rows, dtype=np.float32).reshape(-1, 15):
+            item = row.copy()
+            item[0] *= scale_x
+            item[2] *= scale_x
+            item[1] *= scale_y
+            item[3] *= scale_y
+            item[4:14:2] *= scale_x
+            item[5:14:2] *= scale_y
+            scaled.append(item)
+        return 0.0, np.stack(scaled)
 
 
-def _patch_detector(monkeypatch, rows: np.ndarray | None = None):
-    fake = _FakeDetector(rows)
+def _patch_detector(
+    monkeypatch,
+    rows: np.ndarray | None = None,
+    original_size: tuple[int, int] | None = None,
+):
+    fake = _FakeDetector(rows, original_size=original_size)
 
     def _create(*args, **kwargs):
         return fake
@@ -148,21 +177,31 @@ def test_manifest_resume_and_detect_scaling(tmp_path, monkeypatch) -> None:
     root = tmp_path / "all"
     first = _write_image(root / "a.jpg", size=(2000, 1000))
     second = _write_image(root / "b.jpg", size=(80, 60))
-    rows = np.array([_yunet_row()], dtype=np.float32)
-    fake = _patch_detector(monkeypatch, rows)
+    # bbox/landmarks na imagem original 2000x1000; o fake reescala por tamanho.
+    rows = np.array([_yunet_row(x=10.0, y=12.0, w=40.0, h=48.0)], dtype=np.float32)
+    fake = _patch_detector(monkeypatch, rows, original_size=(2000, 1000))
 
-    job = GalleryJob(root, tmp_path / "out", max_side=1000, score_threshold=0.75)
+    weights = tmp_path / "yunet.onnx"
+    weights.write_bytes(b"fake-yunet")
+    job = GalleryJob(
+        root,
+        tmp_path / "out",
+        detector_path=weights,
+        max_side=1000,
+        score_threshold=0.75,
+    )
     assert job.manifest_path == tmp_path / "out" / "gallery_manifest.json"
 
     faces_a = job.detect_image(first)
     assert len(faces_a) == 1
-    # 2000x1000 reduzido para 1000x500 => scale=0.5 => bbox original * 2.
-    assert fake.input_size == (1000, 500)
+    # 2000x1000: escalas 640x320 e 1000x500; bbox permanece na original.
+    assert fake.input_sizes == [(640, 320), (1000, 500)]
     assert faces_a[0].bbox == pytest.approx((10.0, 12.0, 50.0, 60.0))
     assert faces_a[0].aligned.shape == (112, 112, 3)
     job.record_result(first, faces_a)
 
     fake.rows = None
+    fake.original_size = None
     faces_b = job.detect_image(second)
     assert faces_b == []
     job.record_result(second, faces_b)
@@ -174,7 +213,7 @@ def test_manifest_resume_and_detect_scaling(tmp_path, monkeypatch) -> None:
     assert data["status"]["b.jpg"]["status"] == "no_face"
 
     # Segunda execução não reprocessa nada.
-    job2 = GalleryJob(root, tmp_path / "out", max_side=1000)
+    job2 = GalleryJob(root, tmp_path / "out", detector_path=weights, max_side=1000)
     assert list(job2.iter_new_images()) == []
     assert job2.stats() == {
         "total": 2,

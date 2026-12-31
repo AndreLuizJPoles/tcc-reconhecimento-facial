@@ -25,7 +25,7 @@ Fluxo por imagem:
 2. Alinhamento pelos landmarks
 3. Embedding ArcFace 512-D, normalizado em L2
 
-Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”. Se uma imagem tiver mais de uma face, o CLI exige `--face-index` explícito (não há seleção silenciosa); nas auditorias de fairness a escolha é `--multi-face-policy`, documentada em `tests/fairness_audit/README.MD`.
+Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”. Se uma imagem tiver mais de uma face, o CLI exige `--face-index` explícito (não há seleção silenciosa). No AuraFace as detecções saem da maior para a menor área da bbox, então o índice 0 é o maior rosto; nas auditorias de fairness a escolha é `--multi-face-policy`, documentada em `tests/fairness_audit/README.MD`.
 
 ## Interface multi-modelo
 
@@ -51,7 +51,7 @@ download_auraFace_weights.sh  # Linux/macOS
 
 Os scripts baixam `glintr100.onnx` (Hugging Face `fal/AuraFace-v1`) e `face_detection_yunet_2023mar.onnx` (OpenCV Zoo) com `curl -fL`, removem arquivo incompleto e saem com erro se algum download falhar. Sem o `glintr100.onnx`, a factory lança `FileNotFoundError`; o YuNet só é exigido no primeiro `extract` (o `verify` 1:1 usa apenas `embed_aligned`).
 
-Fluxo: YuNet acha a face → 5 landmarks são **reordenados** (o menor x vira o primeiro olho e o primeiro canto da boca) e alinhados ao template ArcFace → recorte 112×112 → ONNX espera RGB em `(x - 127.5) / 127.5`, NCHW → embedding L2. A bbox do YuNet (`[x, y, w, h]`) é convertida no extrator para `[x1, y1, x2, y2]`, que é o contrato de `FaceDetection.bbox` usado pelo desenho e pela galeria. Observação: o `glintr100.onnx` declara saída com batch 1; `embed_aligned` em lote funciona, mas o ONNX Runtime emite um aviso de shape inference.
+Fluxo: YuNet roda em múltiplas escalas (lado maior 640 e original limitado a 1280; escalas que ampliariam a imagem são puladas) → bbox e 5 landmarks voltam para a imagem original → NMS (IoU 0.4) funde duplicatas → faces ordenadas da maior para a menor área → 5 landmarks são **reordenados** (o menor x vira o primeiro olho e o primeiro canto da boca) e alinhados ao template ArcFace na imagem original → recorte 112×112 → ONNX espera RGB em `(x - 127.5) / 127.5`, NCHW → embedding L2. O limiar padrão do `extract` é `0.8`, o mesmo do gerador de galeria. A bbox do YuNet (`[x, y, w, h]`) é convertida no extrator para `[x1, y1, x2, y2]`, que é o contrato de `FaceDetection.bbox` usado pelo desenho e pela galeria. Observação: o `glintr100.onnx` declara saída com batch 1; `embed_aligned` em lote funciona, mas o ONNX Runtime emite um aviso de shape inference.
 
 ### Licenças e o que não misturar
 
@@ -157,7 +157,7 @@ Cada foto aparece com os retângulos dos rostos detectados e a etiqueta `#N` (`#
 - **Opções úteis:**
   - `--headless`: roda a detecção sem abrir a janela (sem atribuição de identidades, que é manual).
   - `--score-threshold 0.8`: confiança mínima do YuNet para aceitar uma detecção.
-  - `--det-size 640`, `--max-side 1280`: tamanho de entrada do detector e lado máximo antes da detecção.
+  - `--det-size 640`, `--max-side 1280`: escalas da detecção YuNet (lado menor e teto do lado maior).
   - `--retry-errors`: reprocessa imagens marcadas como `error` no manifesto.
 
 ## LFW, treino do adaptador e avaliação

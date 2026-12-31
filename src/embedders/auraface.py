@@ -4,7 +4,9 @@ Detector: YuNet (OpenCV Zoo, MIT). Embedder: AuraFace-v1 (fal.ai, Apache-2.0).
 
 Dois caminhos, como o resto do projeto:
 
-- ``extract``: YuNet acha a face, alinha pelos 5 pontos e roda o ONNX.
+- ``extract``: YuNet em múltiplas escalas acha a face, alinha pelos 5 pontos
+  na imagem original e roda o ONNX. As detecções saem da maior para a menor
+  área da bbox.
 - ``embed_aligned``: faces já alinhadas em 112x112 (benchmarks ``.bin``),
   sem detector, com ``flip`` = soma da saída crua + L2.
 
@@ -29,6 +31,12 @@ import numpy as np
 import onnxruntime as ort
 
 from src.embedders.aligned import coerce_bgr_images, l2_normalize_rows
+from src.face_detection import (
+    DEFAULT_MAX_SIDE,
+    DEFAULT_NMS_IOU,
+    DEFAULT_SCORE_THRESHOLD,
+    detect_yunet_multiscale,
+)
 from src.models import FaceDetection, l2_normalize
 from src.preprocessing import validate_image_array
 
@@ -115,7 +123,9 @@ class AuraFaceExtractor:
         auraface_model_path: str | Path | None = None,
         yunet_model_path: str | Path | None = None,
         det_size: tuple[int, int] = (640, 640),
-        score_threshold: float = 0.9,
+        score_threshold: float = DEFAULT_SCORE_THRESHOLD,
+        max_side: int = DEFAULT_MAX_SIDE,
+        nms_iou: float = DEFAULT_NMS_IOU,
         providers: Sequence[str] | None = None,
         ctx_id: int = -1,
         intra_op_threads: int | None = None,
@@ -130,6 +140,8 @@ class AuraFaceExtractor:
         self._yunet_path = Path(yunet_model_path or DEFAULT_YUNET_PATH)
         self._det_size = tuple(det_size)
         self._score_threshold = float(score_threshold)
+        self._max_side = int(max_side)
+        self._nms_iou = float(nms_iou)
         self._detector: object | None = None
         self._lock = threading.Lock()
 
@@ -234,34 +246,35 @@ class AuraFaceExtractor:
         if validated.ndim == 2:
             validated = cv2.cvtColor(validated, cv2.COLOR_GRAY2BGR)
 
-        height, width = validated.shape[:2]
+        small_side = max(int(self._det_size[0]), int(self._det_size[1]))
         with self._lock:
             detector = self._ensure_detector()
-            detector.setInputSize((width, height))
-            _, faces = detector.detect(validated)
-
-        if faces is None:
-            return []
+            faces = detect_yunet_multiscale(
+                detector,
+                validated,
+                small_side=small_side,
+                max_side=self._max_side,
+                score_threshold=self._score_threshold,
+                nms_iou=self._nms_iou,
+            )
 
         detections: list[FaceDetection] = []
         for face in faces:
-            # YuNet: [x, y, w, h, olho D, olho E, nariz, boca D, boca E, score]
-            x, y, w, h = (float(value) for value in face[:4])
-            bbox_xyxy = np.array([x, y, x + w, y + h], dtype=np.float32)
-            score = float(face[-1])
-            kps = np.asarray(face[4:14], dtype=np.float32).reshape(5, 2)
-
             try:
-                aligned = _align_face(validated, kps, bbox_xyxy)
+                aligned = _align_face(validated, face.kps, face.bbox_xyxy)
             except ValueError as exc:
-                logger.warning("Alinhamento falhou (bbox=%s): %s", bbox_xyxy.tolist(), exc)
+                logger.warning(
+                    "Alinhamento falhou (bbox=%s): %s",
+                    face.bbox_xyxy.tolist(),
+                    exc,
+                )
                 continue
 
             detections.append(
                 FaceDetection(
                     embedding=self._embed_one(aligned),
-                    bbox=bbox_xyxy,
-                    det_score=score,
+                    bbox=face.bbox_xyxy,
+                    det_score=face.score,
                 )
             )
         return detections
