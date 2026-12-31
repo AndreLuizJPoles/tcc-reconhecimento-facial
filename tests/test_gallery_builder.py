@@ -78,10 +78,14 @@ def _yunet_row(x: float = 5.0, y: float = 6.0, w: float = 20.0, h: float = 24.0,
     ("raw", "expected"),
     [
         ("João Silva", "João_Silva"),
-        ("maria_oliveira_santos", "maria_oliveira_santos"),
-        ("  Ana   Souza  ", "Ana_Souza"),
-        ("O'Connor-Smith Costa", "O'Connor-Smith_Costa"),
-        ("Élodie D'Ávila", "Élodie_D'Ávila"),
+        ("thiago souza", "Thiago_Souza"),
+        ("thiago souza silva", "Thiago_Souza_Silva"),
+        ("maria_oliveira_santos", "Maria_Oliveira_Santos"),
+        ("  ana   souza  ", "Ana_Souza"),
+        ("o'connor-smith costa", "O'Connor-Smith_Costa"),
+        ("élodie d'ávila", "Élodie_D'Ávila"),
+        ("A B C D", "A_B_C_D"),
+        ("  maria   das   Neves  de  Souza  e  Silva  ", "Maria_Das_Neves_De_Souza_E_Silva"),
     ],
 )
 def test_normalize_identity_valid(raw: str, expected: str) -> None:
@@ -90,7 +94,7 @@ def test_normalize_identity_valid(raw: str, expected: str) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["", "   ", "João", "A B C D", "../João_Silva", "João/Silva", "João..Silva", "João 123", "João@Silva"],
+    ["", "   ", "João", "../João_Silva", "João/Silva", "João..Silva", "João 123", "João@Silva"],
 )
 def test_normalize_identity_invalid(raw: str) -> None:
     with pytest.raises(ValueError):
@@ -236,6 +240,26 @@ def test_ignore_faces_and_stats(tmp_path) -> None:
     assert job.identities() == []
 
 
+def test_ignore_single_face_does_not_resolve_other_faces(tmp_path) -> None:
+    root = tmp_path / "all"
+    a = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    faces = [_face(a, 0, color=50), _face(a, 1, color=150)]
+    job.record_result(a, faces)
+
+    job.ignore_faces([faces[0]])
+    entry = json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]["a.jpg"]
+    assert entry["ignored_faces"] == [0]
+    assert entry["status"] == "detected"
+    assert job.pending_review_count() == 1
+
+    job.assign_identity("Maria Das Neves De Souza E Silva", [faces[1]])
+    assert job.pending_review_count() == 0
+    assigned = job.list_assignments()
+    assert assigned[0]["face_index"] == 1
+    assert assigned[0]["identity"] == "Maria_Das_Neves_De_Souza_E_Silva"
+
+
 def test_run_gallery_headless_and_dispatch(monkeypatch, tmp_path, capsys) -> None:
     root = tmp_path / "all"
     _write_image(root / "a.jpg")
@@ -369,3 +393,258 @@ def test_traceability_fields_in_manifest(tmp_path) -> None:
     status = json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]["a.jpg"]
     assert status["status"] == "ignored"
     assert status["skip_reason"] == "ignorado pelo operador local"
+
+def test_unassign_and_delete_crop(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=77)
+    saved = job.assign_identity("Ana Souza", [face])
+    assert len(saved) == 1
+    assert saved[0].is_file()
+    crop_sha = hashlib.sha256(saved[0].read_bytes()).hexdigest()
+
+    items = job.list_assignments()
+    assert len(items) == 1
+    assert items[0]["identity"] == "Ana_Souza"
+    assert items[0]["crop_exists"] is True
+
+    record = job.unassign(items[0]["index"], delete_crop=False)
+    assert record["unassigned_at"]
+    assert record["unassigned_by"] == "operador_local"
+    assert saved[0].is_file()
+    assert crop_sha not in job._manifest.get("sha256_index", {})
+    assert job.list_assignments() == []
+    assert job.list_assignments(include_unassigned=True)[0]["unassigned_at"]
+
+    saved2 = job.assign_identity("Ana Souza", [_face(source, color=77)])
+    assert len(saved2) == 1
+
+    items2 = job.list_assignments()
+    rec = job.delete_crop(items2[0]["index"])
+    assert rec["crop_deleted_at"]
+    assert not saved2[0].exists()
+    assert "CROP_DELETED" in job.log_path.read_text(encoding="utf-8")
+
+
+def test_unassign_with_delete_crop(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    saved = job.assign_identity("Ana Souza", [_face(source, color=55)])
+    assert saved[0].is_file()
+    items = job.list_assignments()
+    record = job.unassign(items[0]["index"], delete_crop=True)
+    assert record["crop_deleted_at"]
+    assert not saved[0].exists()
+    assert "DESASSIGNED+DELETED_CROP" in job.log_path.read_text(encoding="utf-8")
+
+
+def test_refresh_total_sees_new_images(tmp_path) -> None:
+    root = tmp_path / "all"
+    _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    job._update_stats(); job.save_manifest()
+    assert job.stats()["total"] == 1
+    _write_image(root / "b.jpg")
+    assert job.refresh_total() == 2
+    assert [p.name for p in job.iter_new_images()] == ["a.jpg", "b.jpg"]
+
+
+def test_reassign_moves_identity_and_keeps_history(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=88)
+    saved = job.assign_identity("thiago souza", [face])
+    assert saved[0].parent.name == "Thiago_Souza"
+    items = job.list_assignments()
+    assert len(items) == 1
+    crop_sha = hashlib.sha256(saved[0].read_bytes()).hexdigest()
+
+    moved = job.reassign([items[0]["index"]], "bruno lima", [face])
+    assert len(moved) == 1
+    assert moved[0].parent.name == "Bruno_Lima"
+    assert moved[0].is_file()
+    assert hashlib.sha256(moved[0].read_bytes()).hexdigest() == crop_sha
+    assert job._manifest["sha256_index"][crop_sha] == "Bruno_Lima"
+
+    all_items = job.list_assignments(include_unassigned=True)
+    assert len(all_items) == 2
+    assert all_items[0]["identity"] == "Thiago_Souza"
+    assert all_items[0]["moved_to"] == "Bruno_Lima"
+    assert all_items[0]["edited_at"]
+    assert all_items[1]["identity"] == "Bruno_Lima"
+    assert all_items[1]["edit_of"] == items[0]["index"]
+    assert len(job.list_assignments()) == 1
+    assert "Bruno_Lima" in job.identities()
+    assert job.stats()["assigned"] == 1
+
+
+def test_reassign_blocks_duplicate_and_name_collision(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face1 = _face(source, color=91)
+    face2 = _face(source, color=92)
+    job.assign_identity("Ana Souza", [face1])
+    job.assign_identity("Bruno Lima", [face2])
+    bruno_idx = job.list_assignments()[1]["index"]
+    with pytest.raises(ValueError, match="Recorte duplicado"):
+        job.reassign([bruno_idx], "Bruno Lima", [face1])
+    assert len(job.list_assignments()) == 2
+
+    (tmp_path / "out" / "carla_souza").mkdir(parents=True)
+    ana_idx = job.list_assignments()[0]["index"]
+    with pytest.raises(ValueError, match="Colisão de identidade"):
+        job.reassign([ana_idx], "Carla Souza", [face1])
+    assert len(job.list_assignments()) == 2
+
+
+def test_unassign_last_association_returns_image_to_review(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    faces = [_face(source, 0, color=50), _face(source, 1, color=100)]
+    job.record_result(source, faces)
+    job.ignore_faces([faces[0]])
+    assert json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]["a.jpg"]["ignored_faces"] == [0]
+    assert job.pending_review_count() == 1
+
+    job.assign_identity("Ana Souza", [faces[1]])
+    assert job.pending_review_count() == 0
+    items = job.list_assignments()
+    assert len(items) == 1
+
+    record = job.unassign(items[0]["index"])
+    assert record["unassigned_at"]
+    assert record["unassigned_by"] == "operador_local"
+
+    data = json.loads(job.manifest_path.read_text(encoding="utf-8"))
+    entry = data["status"]["a.jpg"]
+    assert entry["status"] == "detected"
+    assert entry["assigned"] == 0
+    assert entry["identities"] == []
+    assert "ignored_faces" not in entry
+    assert "skip_reason" not in entry
+    assert job.pending_review_count() == 1
+    assert job.stats()["assigned"] == 0
+    assert job.list_assignments() == []
+    assert job.list_assignments(include_unassigned=True)[0]["unassigned_at"]
+    assert "DESASSIGNED a.jpg <- Ana_Souza" in job.log_path.read_text(encoding="utf-8")
+
+
+def test_unassign_one_of_two_associations_keeps_image_pending(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    faces = [_face(source, 0, color=50), _face(source, 1, color=100)]
+    job.record_result(source, faces)
+    job.assign_identity("Ana Souza", [faces[0]])
+    job.assign_identity("Bruno Lima", [faces[1]])
+
+    entry = json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]["a.jpg"]
+    assert entry["status"] == "assigned"
+    assert entry["assigned"] == 2
+    assert job.pending_review_count() == 0
+    items = job.list_assignments()
+    assert len(items) == 2
+    first_crop = Path(items[0]["saved_path"])
+    assert first_crop.is_file()
+
+    job.unassign(items[0]["index"])
+    entry = json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]["a.jpg"]
+    assert entry["status"] == "detected"
+    assert entry["assigned"] == 1
+    assert entry["identities"] == ["Bruno_Lima"]
+    assert job.pending_review_count() == 1
+    assert job.stats()["assigned"] == 1
+    assert first_crop.is_file()
+    remaining = job.list_assignments()
+    assert len(remaining) == 1
+    assert remaining[0]["identity"] == "Bruno_Lima"
+
+
+def test_remove_identity_blocks_active_crops_and_respects_nonempty_folder(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    saved = job.assign_identity("Ana Souza", [_face(source, color=77)])
+    folder = tmp_path / "out" / "Ana_Souza"
+    assert saved[0].is_file()
+
+    with pytest.raises(ValueError, match="crop"):
+        job.remove_identity("Ana Souza")
+    assert "Ana_Souza" in job._manifest["identities"]
+    assert folder.is_dir()
+
+    items = job.list_assignments()
+    job.unassign(items[0]["index"])
+    history_count = len(job.list_assignments(include_unassigned=True))
+    job.remove_identity("ana_souza")  # comparação por identity_key
+    assert "Ana_Souza" not in job._manifest["identities"]
+    assert "Ana_Souza" in job.identities()  # pasta não é apagada com arquivos
+    assert folder.is_dir() and saved[0].is_file()
+    assert len(job.list_assignments(include_unassigned=True)) == history_count
+    assert "IDENTITY_REMOVED Ana_Souza" in job.log_path.read_text(encoding="utf-8")
+
+    saved[0].unlink()
+    job.remove_identity("Ana Souza")
+    assert not folder.exists()
+    assert "Ana_Souza" not in job.identities()
+
+
+def test_remove_identity_allows_only_superseded_records(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=88)
+    job.assign_identity("Thiago Souza", [face])
+    idx = job.list_assignments()[0]["index"]
+    job.reassign([idx], "Bruno Lima", [face])
+
+    with pytest.raises(ValueError, match="crop"):
+        job.remove_identity("Bruno Lima")
+
+    job.remove_identity("thiago_souza")
+    assert "Thiago_Souza" not in job._manifest["identities"]
+    assert "Bruno_Lima" in job.identities()
+    assert len(job.list_assignments()) == 1
+
+
+def test_sync_input_files_prunes_status_without_touching_assignments(tmp_path) -> None:
+    root = tmp_path / "all"
+    a = _write_image(root / "a.jpg")
+    b = _write_image(root / "b.jpg")
+    c = _write_image(root / "c.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    job.record_result(a, [_face(a)])
+    job.record_result(b, [])
+    job.record_result(c, [_face(c, color=120)])
+    job.assign_identity("Ana Souza", [_face(a)])
+
+    assert job.stats()["total"] == 3
+    assert job.stats()["processed"] == 3
+    assert job.pending_review_count() == 1
+    assignments_before = job.list_assignments()
+    assert len(assignments_before) == 1
+
+    b.unlink()
+    files = job.sync_input_files()
+    assert files == [a, c]
+    status = json.loads(job.manifest_path.read_text(encoding="utf-8"))["status"]
+    assert set(status) == {"a.jpg", "c.jpg"}
+    assert status["a.jpg"]["status"] == "assigned"
+    assert "REMOVED_FROM_INPUT b.jpg" in job.log_path.read_text(encoding="utf-8")
+    assert job.stats()["total"] == 2
+    assert job.stats()["processed"] == 2
+    assert job.stats()["no_face"] == 0
+    assert job.pending_review_count() == 1
+    assert job.list_assignments() == assignments_before
+
+    c.unlink()
+    assert [path.name for path in job.sync_input_files()] == ["a.jpg"]
+    assert job.pending_review_count() == 0
+    assert job.stats()["total"] == 1
+    assert job.stats()["processed"] == 1
+    assert job.list_assignments() == assignments_before

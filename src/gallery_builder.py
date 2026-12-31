@@ -57,26 +57,27 @@ def identity_key(name: str) -> str:
 
 
 def normalize_identity(name: str) -> str:
-    """Valida e normaliza 'Nome Sobrenome [Sobrenome]' para Nome_Sobrenome[_Sobrenome].
+    """Valida e normaliza 'nome sobrenome [sobrenome ...]' para Nome_Sobrenome_...
 
-    Aceita 2 ou 3 tokens separados por espaço ou '_', cada token com letras
-    (incluindo acentos), hífen ou apóstrofo. Levanta ValueError para entradas
-    vazias, com barras, '..', números, símbolos ou tokens demais.
+    Aceita 2 ou mais tokens separados por espaço ou '_', sem limite de
+    sobrenomes nem de comprimento; cada token com letras (incluindo acentos),
+    hífen ou apóstrofo. Todos os tokens vão em TitleCase. Levanta ValueError
+    para entradas vazias, com barras, '..', números ou símbolos.
     """
     if not isinstance(name, str):
         raise ValueError("Identidade inválida: informe um texto com Nome e Sobrenome.")
 
     cleaned = name.strip()
     if not cleaned:
-        raise ValueError("Identidade vazia: informe Nome Sobrenome [Sobrenome].")
+        raise ValueError("Identidade vazia: informe Nome Sobrenome.")
     if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
         raise ValueError(f"Identidade inválida '{name}': barras e '..' não são permitidos.")
 
     tokens = re.split(r"[\s_]+", cleaned)
-    if len(tokens) not in (2, 3):
+    if len(tokens) < 2:
         raise ValueError(
-            f"Identidade inválida '{name}': informe 2 ou 3 tokens "
-            "(Nome Sobrenome [Sobrenome]), separados por espaço ou '_'."
+            f"Identidade inválida '{name}': informe ao menos 2 tokens "
+            "(Nome Sobrenome), separados por espaço ou '_'."
         )
 
     normalized: list[str] = []
@@ -87,7 +88,7 @@ def normalize_identity(name: str) -> str:
                 f"Identidade inválida '{name}': o token '{token}' deve conter "
                 "apenas letras, hífen ou apóstrofo."
             )
-        normalized.append(token)
+        normalized.append(token.title())
 
     return "_".join(normalized)
 
@@ -587,10 +588,112 @@ class GalleryJob:
             )
             entry["assigned"] = int(entry.get("assigned", 0)) + count
             entry["identities"] = sorted(set(entry.get("identities", [])) | {normalized})
+            n_faces = int(entry.get("n_faces", 0))
+            if n_faces > 0 and self._resolved_face_count(entry, key) >= n_faces:
+                entry["status"] = "assigned"
+                entry.pop("skip_reason", None)
         self._log(
             f"ASSIGNED {normalized}: {len(saved)} face(s) gravada(s) "
             f"de {len(faces)} selecionada(s), confirmado por {CONFIRMER}"
         )
+        self._update_stats()
+        self.save_manifest()
+        return saved
+
+    def reassign(
+        self,
+        assignment_indices: Sequence[int],
+        identity: str,
+        faces: Sequence[DetectedFace],
+    ) -> list[Path]:
+        """Edita associações já confirmadas, movendo-as para outra identidade.
+
+        Preserva o registro anterior no manifesto (marcado como editado) e cria
+        um novo registro rastreável com ``edit_of`` apontando para a origem.
+        Bloqueia colisão de nome normalizado e SHA-256 duplicado entre
+        identidades, da mesma forma que ``assign_identity``.
+        """
+        normalized = normalize_identity(identity)
+        if not assignment_indices or len(assignment_indices) != len(faces):
+            raise ValueError("Selecione os registros e os rostos correspondentes para editar.")
+
+        existing = self.identities()
+        current_key = identity_key(normalized)
+        for name in existing:
+            if name != normalized and identity_key(name) == current_key:
+                raise ValueError(
+                    f"Colisão de identidade: '{normalized}' conflita com a pasta "
+                    f"existente '{name}' (mesmo nome ignorando caixa/acentos). "
+                    "Use a identidade já existente para não dividir a pessoa."
+                )
+
+        assignments: list[dict[str, Any]] = self._manifest.setdefault("assignments", [])
+        sha_index: dict[str, str] = self._manifest.setdefault("sha256_index", {})
+        weights_sha = self.weights_sha256
+        timestamp = datetime.now().isoformat(timespec="seconds")
+
+        planned: list[tuple[int, dict[str, Any], str, bytes, DetectedFace]] = []
+        for idx, face in zip(assignment_indices, faces):
+            if idx < 0 or idx >= len(assignments):
+                raise ValueError("Registro de associação inválido.")
+            record = assignments[idx]
+            if not isinstance(record, dict) or record.get("unassigned_at"):
+                raise ValueError("Registro de associação inválido ou já desagregado.")
+            ok, encoded = cv2.imencode(
+                ".jpg", face.aligned, [int(cv2.IMWRITE_JPEG_QUALITY), 95]
+            )
+            if not ok:
+                raise ValueError("Falha ao codificar o recorte em JPEG.")
+            crop_sha = _sha256_bytes(encoded.tobytes())
+            owner = sha_index.get(crop_sha)
+            if owner is not None and owner != normalized and owner != record.get("identity"):
+                raise ValueError(
+                    f"Recorte duplicado (sha256={crop_sha}): já pertence à "
+                    f"identidade '{owner}' e não pode ser associado a '{normalized}'."
+                )
+            planned.append((idx, record, crop_sha, encoded.tobytes(), face))
+
+        saved: list[Path] = []
+        for idx, record, crop_sha, encoded_bytes, face in planned:
+            old_identity = str(record.get("identity", ""))
+            record["edited_at"] = timestamp
+            record["edited_by"] = CONFIRMER
+            if old_identity == normalized:
+                record["edit_reason"] = "revisado sem troca de identidade"
+                continue
+            still_used = any(
+                other_idx != idx
+                and isinstance(other, dict)
+                and not other.get("unassigned_at")
+                and other.get("identity") == old_identity
+                and other.get("sha256") == crop_sha
+                for other_idx, other in enumerate(assignments)
+            )
+            if not still_used and sha_index.get(crop_sha) == old_identity:
+                sha_index.pop(crop_sha, None)
+            path = self.next_available_path(normalized)
+            with path.open("xb") as handle:
+                handle.write(encoded_bytes)
+            sha_index[crop_sha] = normalized
+            record["edit_reason"] = "reatribuído pelo operador local"
+            record["moved_to"] = normalized
+            record["superseded_at"] = timestamp
+            new_record = self._assignment_record(
+                source_path=self._relative_key(face.source_path),
+                crop_sha256=crop_sha,
+                identity=normalized,
+                face=face,
+                timestamp=timestamp,
+                weights_sha=weights_sha,
+                skip_reason=None,
+                saved_path=path,
+            )
+            new_record["edit_of"] = idx
+            assignments.append(new_record)
+            saved.append(path)
+
+        self._remember_identity(normalized)
+        self._check_identity_collisions()
         self._update_stats()
         self.save_manifest()
         return saved
@@ -610,6 +713,7 @@ class GalleryJob:
         """Monta o registro rastreável de uma confirmação ou skip."""
         record: dict[str, Any] = {
             "source_path": source_path,
+            "face_index": int(face.face_index),
             "sha256": crop_sha256,
             "identity": identity,
             "timestamp": timestamp,
@@ -624,20 +728,252 @@ class GalleryJob:
             record["saved_path"] = str(saved_path)
         return record
 
+    def _assigned_face_indices(self, source_key: str) -> set[int]:
+        """Índices de rosto já associados a alguma identidade na imagem de origem."""
+        result: set[int] = set()
+        for record in self._manifest.get("assignments", []):
+            if not isinstance(record, dict) or record.get("unassigned_at") or record.get("superseded_at"):
+                continue
+            if str(record.get("source_path", "")) == source_key:
+                result.add(int(record.get("face_index", -1)))
+        return result
+
+    def _resolved_face_count(self, entry: dict[str, Any], source_key: str) -> int:
+        """Quantidade de rostos resolvidos (atribuídos ou ignorados) de uma imagem."""
+        assigned = self._assigned_face_indices(source_key) or None
+        ignored = {
+            int(index)
+            for index in entry.get("ignored_faces", [])
+            if assigned is None or int(index) not in assigned
+        }
+        count = int(entry.get("assigned", 0)) + len(ignored)
+        return min(max(0, count), max(0, int(entry.get("n_faces", count))))
+
     def ignore_faces(self, faces: Sequence[DetectedFace]) -> None:
-        """Marca as imagens de origem como ignoradas no manifesto."""
+        """Marca somente os rostos selecionados como ignorados pelo operador.
+
+        A imagem só recebe status ``ignored`` quando todos os rostos detectados
+        foram atribuídos ou ignorados; em imagens com vários rostos, ignorar um
+        rosto não resolve os demais.
+        """
         if not faces:
             return
         timestamp = datetime.now().isoformat(timespec="seconds")
-        keys = sorted({self._relative_key(face.source_path) for face in faces})
-        for key in keys:
+        by_key: dict[str, set[int]] = {}
+        for face in faces:
+            by_key.setdefault(self._relative_key(face.source_path), set()).add(int(face.face_index))
+        for key, requested in sorted(by_key.items()):
             entry = self._manifest["status"].setdefault(key, {"status": "detected"})
-            entry["status"] = "ignored"
-            entry["skip_reason"] = "ignorado pelo operador local"
+            assigned = self._assigned_face_indices(key)
+            ignored = {
+                int(index)
+                for index in entry.get("ignored_faces", [])
+                if int(index) not in assigned
+            } | (requested - assigned)
+            entry["ignored_faces"] = sorted(ignored)
             entry["timestamp"] = timestamp
-            self._log(f"IGNORED {key}: ignorado pelo operador local")
+            n_faces = int(entry.get("n_faces", 0))
+            if n_faces > 0 and self._resolved_face_count(entry, key) >= n_faces:
+                if len(ignored) >= n_faces or (requested & assigned):
+                    entry["status"] = "ignored"
+                    entry["skip_reason"] = "ignorado pelo operador local"
+                    self._log(f"IGNORED {key}: todos os rostos resolvidos/ignorados pelo operador local")
+                else:
+                    entry["status"] = "assigned"
+                    entry.pop("skip_reason", None)
+                    self._log(f"IGNORED {key}: rosto(s) {sorted(requested - assigned)} ignorado(s); imagem resolvida")
+            else:
+                entry["status"] = "detected"
+                entry.pop("skip_reason", None)
+                self._log(f"IGNORED {key}: rosto(s) {sorted(requested - assigned)} ignorado(s) pelo operador local")
         self._update_stats()
         self.save_manifest()
+
+    def list_assignments(self, include_unassigned: bool = False) -> list[dict[str, Any]]:
+        """Lista registros de associação (para exibir/desagregar na UI)."""
+        items = []
+        for index, record in enumerate(self._manifest.get("assignments", [])):
+            if not isinstance(record, dict):
+                continue
+            if not include_unassigned and (record.get("unassigned_at") or record.get("superseded_at")):
+                continue
+            item = dict(record)
+            item["index"] = index
+            saved = item.get("saved_path")
+            item["crop_exists"] = bool(saved) and Path(str(saved)).is_file()
+            items.append(item)
+        return items
+
+    def unassign(self, assignment_index: int, *, delete_crop: bool = False) -> dict[str, Any]:
+        """Remove a associação foto-identidade, mantendo rastreabilidade no manifesto.
+
+        Não apaga o registro: marca como desagregado. Remove o SHA-256 do índice
+        para permitir reatribuição futura do mesmo recorte. Opcionalmente exclui
+        o arquivo de crop gravado.
+        """
+        assignments = self._manifest.setdefault("assignments", [])
+        if assignment_index < 0 or assignment_index >= len(assignments):
+            raise ValueError("Registro de associação inválido.")
+        record = assignments[assignment_index]
+        if not isinstance(record, dict):
+            raise ValueError("Registro de associação inválido.")
+        if record.get("unassigned_at"):
+            raise ValueError("Esta associação já foi desagregada.")
+
+        identity = str(record.get("identity", ""))
+        crop_sha = str(record.get("sha256", ""))
+        source_key = str(record.get("source_path", ""))
+        saved_path = record.get("saved_path")
+        timestamp = datetime.now().isoformat(timespec="seconds")
+
+        sha_index: dict[str, str] = self._manifest.setdefault("sha256_index", {})
+        if crop_sha and sha_index.get(crop_sha) == identity:
+            # Só remove se nenhum outro registro ativo da mesma identidade usa este SHA.
+            still_used = any(
+                i != assignment_index
+                and isinstance(other, dict)
+                and not other.get("unassigned_at")
+                and other.get("sha256") == crop_sha
+                and other.get("identity") == identity
+                for i, other in enumerate(assignments)
+            )
+            if not still_used:
+                del sha_index[crop_sha]
+
+        crop_deleted = False
+        if delete_crop and saved_path:
+            path = Path(str(saved_path))
+            if path.is_file():
+                path.unlink()
+                crop_deleted = True
+
+        record["unassigned_at"] = timestamp
+        record["unassigned_by"] = CONFIRMER
+        record["unassign_reason"] = "desagregado pelo operador local"
+        if crop_deleted:
+            record["crop_deleted_at"] = timestamp
+            record["crop_deleted_by"] = CONFIRMER
+
+        # Atualiza contagem por imagem de origem e devolve a imagem à revisão
+        # como se o vínculo tivesse sido removido totalmente (novo item pendente).
+        status_entry = self._manifest.setdefault("status", {}).setdefault(source_key, {"status": "detected"})
+        active_for_source = [
+            other for other in assignments
+            if isinstance(other, dict)
+            and not other.get("unassigned_at")
+            and not other.get("superseded_at")
+            and str(other.get("source_path", "")) == source_key
+        ]
+        status_entry["assigned"] = len(active_for_source)
+        status_entry["identities"] = sorted({str(other.get("identity", "")) for other in active_for_source})
+        n_faces = int(status_entry.get("n_faces", 0))
+        resolved = self._resolved_face_count(status_entry, source_key)
+        if status_entry.get("status") in ("assigned", "ignored") or (n_faces > 0 and resolved < n_faces):
+            status_entry["status"] = "detected"
+            status_entry.pop("skip_reason", None)
+            # Se nenhum rosto ficou atribuído, libera também os ignorados para
+            # que todos os crops voltem a estar disponíveis como um novo item.
+            if not active_for_source:
+                status_entry.pop("ignored_faces", None)
+        self._log(
+            f"{'DESASSIGNED+DELETED_CROP' if crop_deleted else 'DESASSIGNED'} "
+            f"{source_key} <- {identity} (sha256={crop_sha}); imagem devolvida à revisão"
+        )
+        self._update_stats()
+        self.save_manifest()
+        return dict(record)
+
+    def remove_identity(self, identity: str) -> None:
+        """Remove uma identidade sem crops associados/agregados ativos.
+
+        Não apaga pastas com arquivos nem registros históricos do manifesto.
+        """
+        normalized = normalize_identity(identity)
+        active = [
+            record for record in self._manifest.get("assignments", [])
+            if isinstance(record, dict)
+            and not record.get("unassigned_at")
+            and not record.get("superseded_at")
+            and identity_key(str(record.get("identity", ""))) == identity_key(normalized)
+        ]
+        if active:
+            raise ValueError(
+                f"A identidade '{normalized}' ainda possui {len(active)} crop(s) "
+                "associado(s)/agregado(s). Remova os crops antes de excluir a identidade."
+            )
+        identities = [str(item) for item in self._manifest.get("identities", [])]
+        self._manifest["identities"] = [
+            item for item in identities if identity_key(item) != identity_key(normalized)
+        ]
+        folder = self.output_dir / normalized
+        if folder.is_dir() and not any(folder.iterdir()):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        self._log(f"IDENTITY_REMOVED {normalized} (sem crops associados/agregados)")
+        self._update_stats()
+        self.save_manifest()
+
+    def sync_input_files(self) -> list[Path]:
+        """Reconcilia o manifesto com os arquivos presentes na pasta de entrada.
+
+        Imagens removidas da pasta saem de ``status`` e dos contadores (sem
+        apagar o histórico de ``assignments``), e imagens novas ficam prontas
+        para detecção pelo watcher.
+        """
+        files = self.list_input_images() if self.input_dir.is_dir() else []
+        present = {self._relative_key(path) for path in files}
+        statuses = self._manifest.setdefault("status", {})
+        removed = sorted(key for key in statuses if key not in present)
+        for key in removed:
+            entry = statuses.pop(key)
+            self._log(f"REMOVED_FROM_INPUT {key}: arquivo não está mais na pasta (status={entry.get('status')})")
+        self._update_stats()
+        self.save_manifest()
+        return files
+
+    def delete_crop(self, assignment_index: int) -> dict[str, Any]:
+        """Exclui o arquivo de crop de um registro, mantendo rastreabilidade."""
+        assignments = self._manifest.setdefault("assignments", [])
+        if assignment_index < 0 or assignment_index >= len(assignments):
+            raise ValueError("Registro de associação inválido.")
+        record = assignments[assignment_index]
+        if not isinstance(record, dict):
+            raise ValueError("Registro de associação inválido.")
+        saved_path = record.get("saved_path")
+        if not saved_path:
+            raise ValueError("Este registro não possui arquivo de crop.")
+        path = Path(str(saved_path))
+        if not path.is_file():
+            raise ValueError("O arquivo de crop já não existe no disco.")
+        path.unlink()
+        timestamp = datetime.now().isoformat(timespec="seconds")
+        record["crop_deleted_at"] = timestamp
+        record["crop_deleted_by"] = CONFIRMER
+        record["crop_deleted_reason"] = "excluído pelo operador local"
+        self._log(f"CROP_DELETED {record.get('source_path', '')} <- {record.get('identity', '')} ({path.name})")
+        self.save_manifest()
+        return dict(record)
+
+    def refresh_total(self) -> int:
+        """Reconta imagens da pasta (usado pelo watcher para novas imagens)."""
+        self._update_stats()
+        self.save_manifest()
+        return int(self._manifest["stats"].get("total", 0))
+
+    def pending_review_count(self) -> int:
+        """Imagens com rostos ainda não atribuídos nem ignorados pelo operador."""
+        pending = 0
+        for key, entry in self._manifest.get("status", {}).items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") in ("ignored", "no_face", "error"):
+                continue
+            n_faces = int(entry.get("n_faces", 0))
+            if n_faces > 0 and self._resolved_face_count(entry, str(key)) < n_faces:
+                pending += 1
+        return pending
 
     def stats(self) -> dict[str, int]:
         """Resumo numérico do progresso da sessão."""
