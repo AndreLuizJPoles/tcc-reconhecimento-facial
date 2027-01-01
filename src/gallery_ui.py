@@ -103,6 +103,28 @@ def _timestamp() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+class _QueueLogWriter:
+    """Encaminha stdout/stderr do enroll para a fila consumida pela UI."""
+
+    def __init__(self, events: queue.Queue, model: str) -> None:
+        self.events = events
+        self.model = model
+        self.buffer = ""
+
+    def write(self, value: str) -> int:
+        self.buffer += value
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            if line.strip():
+                self.events.put(("enroll_log", (self.model, line.rstrip())))
+        return len(value)
+
+    def flush(self) -> None:
+        if self.buffer.strip():
+            self.events.put(("enroll_log", (self.model, self.buffer.rstrip())))
+        self.buffer = ""
+
+
 def _crop_jpeg_bytes(image: np.ndarray) -> bytes:
     ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
     if not ok:
@@ -373,6 +395,10 @@ class GalleryApp:
             self.stop_event = threading.Event()
             job.stop_requested = self.stop_event  # type: ignore[attr-defined]
         self.worker: threading.Thread | None = None
+        self.enrollment_worker: threading.Thread | None = None
+        self.enrollment_active = False
+        self.enrollment_rows: dict[str, tuple[ttk.Progressbar, tk.StringVar]] = {}
+        self.enrollment_log_count = 0
 
         self.queue_items: list[Path] = []
         self.current_index = -1
@@ -1569,6 +1595,43 @@ class GalleryApp:
                     if path == self._reload_path:
                         self._stop_reload_loading()
                     self._on_detection(path, faces, error)
+                elif kind == "enroll_progress":
+                    model, processed, total, image_path = payload
+                    row = self.enrollment_rows.get(model)
+                    if row:
+                        progress_bar, status_var = row
+                        progress_bar.configure(maximum=max(total, 1), value=processed)
+                        status_var.set(f"{processed}/{total} imagens")
+                elif kind == "enroll_model_start":
+                    model = str(payload)
+                    row = self.enrollment_rows.get(model)
+                    if row:
+                        row[1].set("Inicializando modelo...")
+                    self._append_enrollment_log(f"[{model}] Iniciando cadastro")
+                elif kind == "enroll_log":
+                    model, line = payload
+                    self._append_enrollment_log(f"[{model}] {line}")
+                elif kind == "enroll_model_done":
+                    model, result, error = payload
+                    row = self.enrollment_rows.get(model)
+                    if row:
+                        if error:
+                            row[1].set("Falhou")
+                        else:
+                            row[0].configure(value=row[0].cget("maximum"))
+                            row[1].set("Concluído")
+                    self._append_enrollment_log(
+                        f"[{model}] ERRO: {error}" if error else f"[{model}] Galeria salva: {result['output']}"
+                    )
+                elif kind == "enroll_done":
+                    successes, failures = payload
+                    self.enrollment_active = False
+                    self.enroll_status_var.set(
+                        f"Finalizado: {len(successes)} concluído(s), {len(failures)} falha(s)."
+                    )
+                    self.enroll_close_btn.configure(state="normal", text="Fechar")
+                    self._finalized = True
+                    self._append_enrollment_log("Processo de geração das galerias finalizado.")
                 elif kind == "idle":
                     self._refresh_counters()
                     self._refresh_identities()
@@ -1586,7 +1649,7 @@ class GalleryApp:
                     self._refresh_counters()
         except queue.Empty:
             pass
-        if not self.stop_event.is_set():
+        if not self.stop_event.is_set() or self.enrollment_active:
             self.root.after(POLL_MS, self._drain_events)
 
     def _sync_queue(self, add_paths=()):
@@ -2374,6 +2437,8 @@ class GalleryApp:
         self._show_current()
 
     def _finish(self) -> None:
+        if self.enrollment_active:
+            return
         stats = self.job.stats()
         total = int(stats.get("total", 0))
         processed = int(stats.get("processed", 0))
@@ -2381,10 +2446,205 @@ class GalleryApp:
         if total == 0 or processed < total or pending > 0:
             if not messagebox.askyesno("Finalizar", "Ainda há imagens pendentes. Deseja finalizar mesmo assim?"):
                 return
-        self._finalized = True
+        self._open_enrollment_dialog()
+
+    def _open_enrollment_dialog(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Gerar galerias de reconhecimento")
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+
+        content = ttk.Frame(dialog, padding=16, style="TFrame")
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="Modelos de reconhecimento facial", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(content, text="Selecione um ou mais modelos para gerar os índices .npz.", foreground=MUTED).pack(anchor="w", pady=(2, 8))
+
+        model_vars = {
+            "auraface": tk.BooleanVar(value=True),
+            "arcface": tk.BooleanVar(value=False),
+        }
+        for model, label in (("auraface", "AuraFace"), ("arcface", "ArcFace")):
+            ttk.Checkbutton(content, text=label, variable=model_vars[model]).pack(anchor="w", pady=2)
+
+        ttk.Label(content, text="Arquivo de saída (.npz)", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(12, 4))
+        output_var = tk.StringVar(value="results/gallery-auraface.npz")
+        output_row = ttk.Frame(content)
+        output_row.pack(fill="x")
+        output_entry = ttk.Entry(output_row, textvariable=output_var, width=48)
+        output_entry.pack(side="left", fill="x", expand=True)
+
+        def browse_output() -> None:
+            selected = filedialog.asksaveasfilename(
+                parent=dialog,
+                title="Salvar índice da galeria",
+                initialfile=Path(output_var.get()).name,
+                initialdir=str(Path(output_var.get()).parent),
+                defaultextension=".npz",
+                filetypes=(("Índice NumPy", "*.npz"), ("Todos os arquivos", "*.*")),
+            )
+            if selected:
+                output_var.set(selected)
+
+        ttk.Button(output_row, text="Procurar...", command=browse_output).pack(side="left", padx=(6, 0))
+
+        ttk.Label(content, text="Dispositivo de processamento", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(12, 4))
+        device_var = tk.StringVar(value="cpu")
+        device_row = ttk.Frame(content)
+        device_row.pack(anchor="w")
+        ttk.Radiobutton(device_row, text="CPU", value="cpu", variable=device_var).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(device_row, text="GPU (CUDA)", value="cuda", variable=device_var).pack(side="left")
+
+        buttons = ttk.Frame(content)
+        buttons.pack(fill="x", pady=(16, 0))
+
+        def start() -> None:
+            models = [model for model, variable in model_vars.items() if variable.get()]
+            output_path = output_var.get().strip()
+            if not models:
+                messagebox.showwarning("Modelos", "Selecione pelo menos um modelo.", parent=dialog)
+                return
+            if not output_path:
+                messagebox.showwarning("Saída", "Informe o arquivo .npz de saída.", parent=dialog)
+                return
+            if Path(output_path).suffix.lower() != ".npz":
+                output_path += ".npz"
+            dialog.destroy()
+            self._start_enrollment(models, Path(output_path), device_var.get())
+
+        ttk.Button(buttons, text="Cancelar", command=dialog.destroy).pack(side="right")
+        ttk.Button(buttons, text="Gerar galeria", style="Accent.TButton", command=start).pack(side="right", padx=(0, 6))
+        dialog.update_idletasks()
+        dialog.geometry(f"{max(dialog.winfo_reqwidth(), 470)}x{dialog.winfo_reqheight()}")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+    def _start_enrollment(self, models: list[str], output_path: Path, device: str) -> None:
+        self.enrollment_active = True
+        self.finish_btn.configure(state="disabled")
+        self.stop_event.set()
+
+        window = tk.Toplevel(self.root)
+        window.title("Gerando galerias")
+        window.configure(bg=BG)
+        window.geometry("620x" + str(190 + 74 * len(models)))
+        window.minsize(560, 190)
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.enrollment_window = window
+
+        panel = ttk.Frame(window, padding=16, style="TFrame")
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Geração dos índices faciais", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        self.enroll_status_var = tk.StringVar(value="Preparando processamento...")
+        ttk.Label(panel, textvariable=self.enroll_status_var, foreground=MUTED).pack(anchor="w", pady=(2, 10))
+        self.enrollment_rows = {}
+        for model in models:
+            row = ttk.Frame(panel)
+            row.pack(fill="x", pady=5)
+            ttk.Label(row, text=model.upper(), width=12, font=("Segoe UI", 9, "bold")).pack(side="left")
+            progress_bar = ttk.Progressbar(row, mode="determinate", maximum=1)
+            progress_bar.pack(side="left", fill="x", expand=True, padx=8)
+            status_var = tk.StringVar(value="Na fila")
+            ttk.Label(row, textvariable=status_var, width=16, foreground=MUTED).pack(side="right")
+            self.enrollment_rows[model] = (progress_bar, status_var)
+
+        self.enroll_log_toggle = ttk.Button(panel, text="▸ Logs (0)", command=self._toggle_enrollment_logs)
+        self.enroll_log_toggle.pack(fill="x", pady=(8, 0))
+        self.enroll_log_frame = tk.Frame(panel, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        self.enroll_log_text = tk.Text(self.enroll_log_frame, height=8, bg=CARD, fg=INK, font=("Consolas", 8), wrap="word", relief="flat")
+        self.enroll_log_text.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        log_scroll = ttk.Scrollbar(self.enroll_log_frame, orient="vertical", command=self.enroll_log_text.yview)
+        log_scroll.pack(side="right", fill="y", pady=6)
+        self.enroll_log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
+        self.enroll_log_frame.pack_forget()
+        self.enroll_close_btn = ttk.Button(panel, text="Aguarde...", state="disabled", command=self._close_after_enrollment)
+        self.enroll_close_btn.pack(anchor="e", pady=(10, 0))
+
+        self.enrollment_worker = threading.Thread(
+            target=self._run_enrollment,
+            args=(models, output_path, device),
+            name="gallery-enrollment",
+            daemon=True,
+        )
+        self.enrollment_worker.start()
+
+    def _run_enrollment(self, models: list[str], output_path: Path, device: str) -> None:
+        import contextlib
+
+        successes: list[dict[str, Any]] = []
+        failures: list[tuple[str, str]] = []
+        if self.worker and self.worker.is_alive():
+            self.worker.join()
+
+        for model in models:
+            model_output = output_path
+            if len(models) > 1:
+                stem = output_path.stem
+                if stem == "gallery-auraface":
+                    stem = "gallery"
+                model_output = output_path.with_name(f"{stem}-{model}{output_path.suffix}")
+            elif model == "arcface" and output_path.name == "gallery-auraface.npz":
+                model_output = output_path.with_name("gallery-arcface.npz")
+
+            self.events.put(("enroll_model_start", model))
+            writer = _QueueLogWriter(self.events, model)
+            try:
+                from src.main import run_enroll
+
+                argv = [
+                    "enroll",
+                    "--gallery", str(self.job.output_dir),
+                    "--output", str(model_output),
+                    "--model", model,
+                    "--device", device,
+                ]
+                with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+                    result = run_enroll(
+                        argv,
+                        progress_callback=lambda processed, total, path, name=model: self.events.put(
+                            ("enroll_progress", (name, processed, total, path))
+                        ),
+                    )
+                successes.append(result)
+                self.events.put(("enroll_model_done", (model, result, None)))
+            except Exception as error:  # noqa: BLE001 - cada modelo falha independentemente
+                failures.append((model, str(error)))
+                self.events.put(("enroll_model_done", (model, None, str(error))))
+            finally:
+                writer.flush()
+
+        self.events.put(("enroll_done", (successes, failures)))
+
+    def _append_enrollment_log(self, line: str) -> None:
+        if not hasattr(self, "enroll_log_text"):
+            return
+        self.enrollment_log_count += 1
+        self.enroll_log_toggle.configure(text=f"▸ Logs ({self.enrollment_log_count})" if not self.enroll_log_frame.winfo_ismapped() else f"▾ Logs ({self.enrollment_log_count})")
+        self.enroll_log_text.configure(state="normal")
+        self.enroll_log_text.insert("end", line + "\n")
+        self.enroll_log_text.see("end")
+        self.enroll_log_text.configure(state="disabled")
+
+    def _toggle_enrollment_logs(self) -> None:
+        if self.enroll_log_frame.winfo_ismapped():
+            self.enroll_log_frame.pack_forget()
+            self.enroll_log_toggle.configure(text=f"▸ Logs ({self.enrollment_log_count})")
+        else:
+            self.enroll_log_frame.pack(fill="both", expand=True, pady=(4, 0), before=self.enroll_close_btn)
+            self.enroll_log_toggle.configure(text=f"▾ Logs ({self.enrollment_log_count})")
+
+    def _close_after_enrollment(self) -> None:
+        if self.enrollment_active:
+            return
         self._on_close()
 
     def _on_close(self) -> None:
+        if self.enrollment_active:
+            messagebox.showinfo("Geração em andamento", "Aguarde a geração das galerias terminar.")
+            return
         self._close_fullscreen()
         self.stop_event.set()
         if self.worker and self.worker.is_alive():

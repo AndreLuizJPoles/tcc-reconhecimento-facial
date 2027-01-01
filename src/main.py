@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 from src.data.lfw import LFW_ROOT, load_splits, prepare_lfw
 from src.data.identity_datasets import SUPPORTED_DATASETS, prepare_identity_dataset
@@ -529,13 +530,18 @@ def select_face(
 def run_enroll(
     argv: list[str] | None = None,
     extractor: FaceEmbedder | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict:
     args = parse_args(argv)
     if args.command != "enroll":
         raise ValueError("Comando esperado: enroll")
 
     extractor = extractor or build_extractor(args)
-    gallery, report = FaceGallery.enroll(args.gallery, extractor)
+    gallery, report = FaceGallery.enroll(
+        args.gallery,
+        extractor,
+        progress_callback=progress_callback,
+    )
     if not gallery.records:
         raise ValueError(
             "Nenhum rosto cadastrado. Verifique as pastas em "
