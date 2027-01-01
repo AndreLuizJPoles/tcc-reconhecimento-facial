@@ -618,7 +618,7 @@ class GalleryJob:
                 raise ValueError("Registro de associação inválido.")
             record = assignments[idx]
             if not isinstance(record, dict) or record.get("unassigned_at"):
-                raise ValueError("Registro de associação inválido ou já desagregado.")
+                raise ValueError("Registro de associação inválido ou já desatribuído.")
             ok, encoded = cv2.imencode(
                 ".jpg", face.aligned, [int(cv2.IMWRITE_JPEG_QUALITY), 95]
             )
@@ -787,7 +787,7 @@ class GalleryJob:
     def unassign(self, assignment_index: int, *, delete_crop: bool = False) -> dict[str, Any]:
         """Remove a associação foto-identidade, mantendo rastreabilidade no manifesto.
 
-        Não apaga o registro: marca como desagregado. Remove o SHA-256 do índice
+        Não apaga o registro: marca como desatribuído. Remove o SHA-256 do índice
         para permitir reatribuição futura do mesmo recorte. Opcionalmente exclui
         o arquivo de crop gravado.
         """
@@ -829,7 +829,7 @@ class GalleryJob:
 
         record["unassigned_at"] = timestamp
         record["unassigned_by"] = CONFIRMER
-        record["unassign_reason"] = "desagregado pelo operador local"
+        record["unassign_reason"] = "desatribuído pelo operador local"
         if crop_deleted:
             record["crop_deleted_at"] = timestamp
             record["crop_deleted_by"] = CONFIRMER
@@ -864,7 +864,7 @@ class GalleryJob:
         return dict(record)
 
     def remove_identity(self, identity: str) -> None:
-        """Remove uma identidade sem crops associados/agregados ativos.
+        """Remove uma identidade sem crops associados/atribuídos ativos.
 
         Não apaga pastas com arquivos nem registros históricos do manifesto.
         """
@@ -879,7 +879,7 @@ class GalleryJob:
         if active:
             raise ValueError(
                 f"A identidade '{normalized}' ainda possui {len(active)} crop(s) "
-                "associado(s)/agregado(s). Remova os crops antes de excluir a identidade."
+                "associado(s)/atribuído(s). Remova os crops antes de excluir a identidade."
             )
         identities = [str(item) for item in self._manifest.get("identities", [])]
         self._manifest["identities"] = [
@@ -891,7 +891,7 @@ class GalleryJob:
                 folder.rmdir()
             except OSError:
                 pass
-        self._log(f"IDENTITY_REMOVED {normalized} (sem crops associados/agregados)")
+        self._log(f"IDENTITY_REMOVED {normalized} (sem crops associados/atribuídos)")
         self._update_stats()
         self.save_manifest()
 
@@ -958,3 +958,14 @@ class GalleryJob:
     def stats(self) -> dict[str, int]:
         """Resumo numérico do progresso da sessão."""
         return dict(self._manifest["stats"])
+
+    def ignore_image(self, path: str | Path) -> None:
+        """Marca como ignorada uma imagem sem rostos detectados (ou com erro)."""
+        key = self._relative_key(path)
+        entry = self._manifest["status"].setdefault(key, {"n_faces": 0})
+        entry["status"] = "ignored"
+        entry["skip_reason"] = "ignorado pelo operador local"
+        entry["timestamp"] = datetime.now().isoformat(timespec="seconds")
+        self._log(f"IGNORED {key}: imagem sem rosto ignorada pelo operador local")
+        self._update_stats()
+        self.save_manifest()

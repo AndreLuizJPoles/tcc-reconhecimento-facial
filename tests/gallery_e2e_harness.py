@@ -45,8 +45,8 @@ button.accent{background:#2070b0;border:0;font-weight:bold}
   <button id="ignore-btn">Ignorar (Espaço)</button>
   <button id="assign-btn" class="accent">Confirmar identidade (Enter)</button>
 </div>
-<h2>Agregados</h2>
-<input id="agg-search" placeholder="Buscar agregados...">
+<h2>Atribuídos</h2>
+<input id="agg-search" placeholder="Buscar atribuídos...">
 <button id="select-all-btn">Selecionar todos</button>
 <div id="agg-tree"></div>
 <button id="edit-selected-btn" class="accent">Editar selecionados</button>

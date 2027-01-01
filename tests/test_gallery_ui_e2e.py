@@ -2,8 +2,9 @@
 
 Usa ``GalleryJob`` real (manifesto e arquivos no disco) com detecção YuNet
 substituída por rostos determinísticos, sem rede e sem pesos externos. Valida
-os fluxos reportados: atalhos 1-9, Espaço/Enter por rosto, stack sem
-IndexError, grafo com pai colapsado/busca e normalização longa de identidade.
+os fluxos reportados: associação por identidade via ``1..9`` (QWERTY) e mouse,
+badges ``#N``/``+N``, confirmação Enter = botão, ``Del``, menu de contexto,
+``Esc`` no fullscreen, ``Ignorar``, edição/desagregação, watcher e layout.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import pytest
 
 from src import gallery_builder
 from src.gallery_builder import DetectedFace, GalleryJob
-from src.gallery_ui import GalleryApp
+from src.gallery_ui import AGG_SEARCH_PLACEHOLDER, DIR_BUTTON_SUFFIX, GalleryApp
 
 
 def _write_image(path: Path) -> Path:
@@ -39,7 +40,7 @@ def _face(source: Path, face_index: int, score: float, color: int) -> DetectedFa
     )
 
 
-def _pump(root: tk.Tk, seconds: float = 0.7) -> None:
+def _pump(root: tk.Misc, seconds: float = 0.7) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         root.update()
@@ -71,6 +72,7 @@ def tk_master():
 @pytest.fixture
 def app_factory(monkeypatch, tmp_path, tk_master):
     created: list[tuple[tk.Tk, GalleryApp]] = []
+    popups: list[tuple[tk.Menu, Any]] = []
 
     def _fake_detect(self: GalleryJob, path: Path) -> list[DetectedFace]:
         name = Path(path).name
@@ -84,6 +86,11 @@ def app_factory(monkeypatch, tmp_path, tk_master):
     monkeypatch.setattr("src.gallery_ui.messagebox.showwarning", lambda *a, **k: None)
     monkeypatch.setattr("src.gallery_ui.messagebox.showerror", lambda *a, **k: None)
     monkeypatch.setattr("src.gallery_ui.messagebox.askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(
+        tk.Menu,
+        "tk_popup",
+        lambda self, x, y: popups.append((self, (x, y))),
+    )
 
     def _create(*, with_assignments: bool = False) -> tuple[tk.Tk, GalleryApp, GalleryJob, Path]:
         input_dir = tmp_path / "in"
@@ -104,6 +111,7 @@ def app_factory(monkeypatch, tmp_path, tk_master):
         _pump(root, 0.6)
         return root, app, job, input_dir
 
+    _create.popups = popups  # type: ignore[attr-defined]
     yield _create
 
     for root, app in created:
@@ -116,63 +124,138 @@ def app_factory(monkeypatch, tmp_path, tk_master):
                 pass
 
 
-def test_rank_keys_ignore_enter_and_stack_expansion(app_factory) -> None:
-    root, app, job, _ = app_factory()
+def _create_identity(app: GalleryApp, name: str) -> None:
+    app.new_identity_var.set(name)
+    app._create_identity()
+
+
+def test_number_keys_stage_by_identity_and_enter_confirms(app_factory) -> None:
+    (root, app, job, _) = app_factory()
     assert len(app.queue_items) == 2
     assert app.selected_indices == {0}, "primeiro rosto por confiança pré-selecionado"
 
-    # Teclas 1/2 no foco da foto trocam o rosto selecionado.
+    # Teclas 1/2 NÃO trocam um crop pelo outro: associam #N à identidade selecionada.
+    _create_identity(app, "Thiago Souza")
     app._focus_photo()
-    root.event_generate("2")
-    _pump(root, 0.05)
-    assert app.selected_indices == {1}
     root.event_generate("1")
     _pump(root, 0.05)
-    assert app.selected_indices == {0}
+    assert app.staged["Thiago_Souza"] == {0}
+    assert "+1" in _collect_labels(app.identity_list)
 
-    # Criar identidade longa devolve o foco para a foto (atalhos continuam ativos).
-    app.new_identity_var.set("  maria   das   Neves   de   Souza   e   Silva ")
-    app.new_identity_entry.focus_set()
-    app.root.event_generate("<Return>")
+    # Mudar de identidade e apertar '1' associa o MESMO #1 a outra identidade (pendente).
+    _create_identity(app, "Andre Lima")
+    root.event_generate("2")
     _pump(root, 0.05)
-    assert "Maria_Das_Neves_De_Souza_E_Silva" in app.identity_list.get(0, "end")
-    assert app.root.focus_get() is app.canvas
+    assert app.staged["Andre_Lima"] == {1}
+    assert "+2" in _collect_labels(app.identity_list)
 
-    # Espaço ignora somente o rosto selecionado; a imagem ainda tem outro rosto pendente.
-    root.event_generate("<space>")
-    _pump(root, 0.05)
-    status = job._manifest["status"]["a.jpg"]
-    assert status["ignored_faces"] == [0]
-    assert status["status"] == "detected"
-    assert job.pending_review_count() >= 1
-    assert app.selected_indices == {1}
-
-    # Enter confirma somente o rosto restante selecionado.
+    # Enter tem exatamente o mesmo comportamento do botão "Confirmar identidade".
+    assert app.assign_btn.cget("text") == "Confirmar identidade (Enter)"
     root.event_generate("<Return>")
     _pump(root, 0.15)
-    status = job._manifest["status"]["a.jpg"]
-    assert status["assigned"] == 1
-    assert status["ignored_faces"] == [0]
-    assert status["status"] in ("assigned", "ignored")
-    assert job.pending_review_count() == 1  # somente b.jpg permanece pendente
-    assert job.list_assignments()[0]["identity"] == "Maria_Das_Neves_De_Souza_E_Silva"
+    active = job.list_assignments(include_unassigned=False)
+    assert {item["identity"] for item in active} == {"Thiago_Souza", "Andre_Lima"}
+    assert {int(item["face_index"]) for item in active} == {0, 1}
+    assert app.staged == {}
 
+    # Teclas numéricas são somente da linha superior QWERTY (não numpad).
+    assert not root.bind("<KP_1>")
     # Estado obsoleto do stack não pode causar IndexError.
     app.confidence_order = [9, 42]
-    app._expand_stack()
+    app._render_stack()
     _pump(root, 0.05)
     assert app.confidence_order == [0, 1]
 
 
-def test_graph_parent_collapsed_search_and_selection_persistence(app_factory) -> None:
-    root, app, job, _ = app_factory(with_assignments=True)
+def test_mouse_badge_and_del_association_flows(app_factory) -> None:
+    (root, app, job, _) = app_factory()
+    _create_identity(app, "Thiago Souza")
+    _create_identity(app, "Andre Lima")
+    app._select_identity("Thiago_Souza")
+
+    # Clique num crop associa à identidade já selecionada.
+    app._on_crop_click(0)
+    assert app.staged["Thiago_Souza"] == {0}
+    # Clique no badge "+1" da identidade remove o crop associado.
+    app._on_badge_click("Thiago_Souza", "staged", 0, -1)
+    assert "Thiago_Souza" not in app.staged
+
+    # Selecionar crop e clicar em outra identidade associa o crop nela.
+    app._on_crop_click(0)
+    assert app._crop_user_selected
+    app._on_identity_name_click("Andre_Lima")
+    assert app.staged["Andre_Lima"] == {0}
+    assert "+1" in _collect_labels(app.identity_list)
+
+    # DEL remove o crop daquela identidade.
+    app._select_identity("Andre_Lima")
+    app.selected_indices = {0}
+    root.event_generate("<Delete>")
+    _pump(root, 0.05)
+    assert "Andre_Lima" not in app.staged
+    assert not job.list_assignments(include_unassigned=False)
+
+    # Sem nenhum crop associado/atribuído, DEL pergunta se deseja excluir a identidade.
+    before = set(job.identities())
+    app._select_identity("Andre_Lima")
+    root.event_generate("<Delete>")
+    _pump(root, 0.05)
+    assert "Andre_Lima" not in job.identities() or "Andre_Lima" not in before
+
+
+def test_badge_remove_assigned_and_identity_context_menu(app_factory) -> None:
+    (root, app, job, _) = app_factory(with_assignments=True)
+    popups = app_factory.popups
+    assert len(job.list_assignments(include_unassigned=False)) == 3
+
+    # Volta à imagem a.jpg, de onde vieram os atribuídos de Ana Souza e Bruno Costa.
+    app.current_index = 0
+    app._show_current()
+    # Clicar no "#1" na identidade Ana Souza remove o crop atribuído e devolve a imagem à revisão.
+    ana_badges = app._identity_badges("Ana_Souza")
+    assert any(text == "#1" and kind == "agg" for text, kind, _, _ in ana_badges)
+    app._on_badge_click("Ana_Souza", "agg", ana_badges[0][2], ana_badges[0][3])
+    _pump(root, 0.05)
+    assert len(job.list_assignments(include_unassigned=False)) == 2
+    assert job.pending_review_count() >= 1
+
+    # Menu de botão direito: ações disponíveis conforme a presença de crops.
+    app._identity_context_menu("Ana_Souza", type("Event", (), {"x_root": 10, "y_root": 10})())
+    menu = popups[-1][0]
+    items = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)]
+    states = {menu.entrycget(i, "label"): menu.entrycget(i, "state") for i in range(menu.index("end") + 1)}
+    assert "Remover todos associados" in items
+    assert "Remover todos crops associados e atribuídos" in items
+    assert "Remover identidade" in items
+    assert states["Remover identidade"] == "disabled"  # ainda há crop atribuído
+    assert states["Remover todos crops associados e atribuídos"] == "normal"
+
+    _create_identity(app, "Sem Crops")
+    app._identity_context_menu("Sem Crops", type("Event", (), {"x_root": 10, "y_root": 10})())
+    menu = popups[-1][0]
+    states = {menu.entrycget(i, "label"): menu.entrycget(i, "state") for i in range(menu.index("end") + 1)}
+    assert states["Remover identidade"] == "normal"
+    assert states["Remover todos associados"] == "disabled"
+    assert states["Remover todos crops associados e atribuídos"] == "disabled"
+
+
+def test_ignore_edit_enter_and_unassign(app_factory) -> None:
+    (root, app, job, _) = app_factory(with_assignments=True)
     ana = [i for i, item in enumerate(app.assigned_records) if item["identity"] == "Ana_Souza"]
     bruno = [i for i, item in enumerate(app.assigned_records) if item["identity"] == "Bruno_Costa"]
     assert len(ana) == 2 and len(bruno) == 1
 
     # Nenhum texto/botão removido pode permanecer na janela.
-    assert "Excluir crop" not in _collect_labels(root)
-    assert "pai marca filhos" not in _collect_labels(root)
+    labels = _collect_labels(root)
+    assert "Excluir crop" not in labels
+    assert "pai marca filhos" not in labels
+    assert "Abrir pasta" not in labels
+    assert "Editar" not in [str(w.cget("text")) for w in root.winfo_children() if hasattr(w, "cget") and "text" in w.keys()]
+
+    # "Editar selecionados" e "Desagregar" lado a lado na mesma linha.
+    assert app.edit_assigned_btn.grid_info()["row"] == app.unassign_btn.grid_info()["row"]
+    assert app.edit_assigned_btn.grid_info()["column"] == 0
+    assert app.unassign_btn.grid_info()["column"] == 1
 
     # Pai colapsado: 1 clique no nome marca todos os filhos (sem 2º clique).
     app._toggle_graph_group("Ana_Souza")
@@ -206,3 +289,127 @@ def test_graph_parent_collapsed_search_and_selection_persistence(app_factory) ->
     assert all(app.agg_child_vars[i].get() == 1 for i in ana + bruno)
     app._select_all_agg()
     assert app.agg_selected == set()
+
+    # Editar selecionados -> Ignorar preserva a agregação; Enter = "Salvar edição".
+    app.agg_selected.update(ana[:1])
+    app._start_edit_mode()
+    assert app.edit_mode
+    assert app.assign_btn.cget("text") == "Salvar edição (Enter)"
+    before = len(job.list_assignments(include_unassigned=False))
+    root.event_generate("<space>")
+    _pump(root, 0.05)
+    assert len(job.list_assignments(include_unassigned=False)) == before
+    assert app.edit_mode
+    root.event_generate("<Return>")
+    _pump(root, 0.15)
+    assert not app.edit_mode
+
+    # Desagregar: sai dos atribuídos e volta à fila de revisão como novo item.
+    app.agg_selected.update(bruno)
+    app._unassign_selected()
+    _pump(root, 0.05)
+    assert not job.list_assignments(include_unassigned=False)
+    assert job.pending_review_count() == 1
+    assert len(app.queue_items) == 2
+
+
+def test_watcher_removed_image_updates_queue_and_counts(app_factory) -> None:
+    (root, app, job, input_dir) = app_factory()
+    assert len(app.queue_items) == 2
+    deadline = time.monotonic() + 2.0
+    while len(job._manifest["status"]) < 2 and time.monotonic() < deadline:
+        _pump(root, 0.1)
+    assert job.stats()["total"] == 2
+
+    (input_dir / "a.jpg").unlink()
+    files = job.sync_input_files()
+    app.events.put(("sync", files))
+    _pump(root, 0.2)
+    assert all(path.name != "a.jpg" for path in app.queue_items)
+    assert job.stats()["total"] == 1
+    assert "a.jpg" not in job._manifest["status"]
+
+
+def test_directory_button_stack_preview_and_layout(app_factory, monkeypatch) -> None:
+    (root, app, job, _) = app_factory()
+    labels = _collect_labels(root)
+    assert DIR_BUTTON_SUFFIX.strip() in labels[0] or any(DIR_BUTTON_SUFFIX in t for t in labels)
+    assert any(DIR_BUTTON_SUFFIX in app.photo_dir_btn.label.cget("text") for _ in [0])
+    assert DIR_BUTTON_SUFFIX in app.agg_dir_btn.label.cget("text")
+
+    # Caminho longo é abreviado com elipses, sem estourar a largura disponível.
+    long_path = Path("E:/" + "IMAGENS_DE_TESTE_REC_FACIAL_" + "LONGO" * 30)
+    app.photo_dir_btn.path_getter = lambda: long_path
+    app.photo_dir_btn.refresh()
+    text = app.photo_dir_btn.label.cget("text")
+    assert "…" in text and DIR_BUTTON_SUFFIX in text
+    assert app.photo_dir_btn.label.winfo_reqwidth() <= app.photo_dir_btn.winfo_width() + 2
+
+    # Photo Stack sempre visível (sem hover) com preview do recorte alinhado à direita.
+    assert app.stack_expanded is True
+    assert app.stack_frame.winfo_ismapped()
+    assert len(app.stack_frame.winfo_children()) >= 2
+    assert app.preview_box.winfo_ismapped()
+    assert app.preview_box.winfo_rootx() > app.stack_frame.winfo_rootx()
+    assert str(app.agg_search_entry.cget("textvariable")) == str(app.agg_search_var)
+    assert AGG_SEARCH_PLACEHOLDER == app.agg_search_var.get()
+
+    # Sem scroll vertical no corpo da janela (apenas logs recolhíveis e listas internas).
+    body = root.winfo_children()[1]
+    assert any("Scrollbar" in str(c.winfo_class()) and c.winfo_ismapped() for c in body.winfo_children()) is False
+
+    # Selecionar Diretório troca a pasta monitorada sem fechar a janela.
+    chosen = job.input_dir.parent / "nova_entrada"
+    chosen.mkdir(exist_ok=True)
+    monkeypatch.setattr("src.gallery_ui.filedialog.askdirectory", lambda **_kw: str(chosen))
+    app._change_input_dir()
+    _pump(root, 0.1)
+    assert app.job.input_dir == chosen
+    assert root.winfo_exists()
+
+
+def test_fullscreen_esc_and_framing_shortcuts(app_factory) -> None:
+    (root, app, job, _) = app_factory()
+    app._focus_photo()
+    root.event_generate("<F11>")
+    _pump(root, 0.05)
+    assert app.fullscreen_window is not None
+    root.event_generate("<Escape>")
+    _pump(root, 0.05)
+    assert app.fullscreen_window is None
+
+    # F11 abre e Esc fecha mesmo quando o foco está no canvas do fullscreen.
+    app._focus_photo()
+    root.event_generate("<F11>")
+    _pump(root, 0.05)
+    assert app.fullscreen_window is not None
+    app.fullscreen_window.event_generate("<Escape>")
+    _pump(root, 0.05)
+    assert app.fullscreen_window is None
+
+    # Criar identidade longa devolve o foco para a foto.
+    app.new_identity_var.set("  maria   das   Neves   de   Souza   e   Silva ")
+    app.new_identity_entry.focus_set()
+    app.root.event_generate("<Return>")
+    _pump(root, 0.05)
+    assert "Maria_Das_Neves_De_Souza_E_Silva" in app.identity_list.get(0, "end")
+    assert app.root.focus_get() is app.canvas
+
+    # Espaço ignora somente o rosto selecionado; a imagem ainda tem outro rosto pendente.
+    root.event_generate("<space>")
+    _pump(root, 0.05)
+    status = job._manifest["status"]["a.jpg"]
+    assert status["ignored_faces"] == [0]
+    assert status["status"] == "detected"
+    assert job.pending_review_count() >= 1
+    assert app.selected_indices == {1}
+
+    # Enter confirma somente o rosto restante selecionado.
+    root.event_generate("<Return>")
+    _pump(root, 0.15)
+    status = job._manifest["status"]["a.jpg"]
+    assert status["assigned"] == 1
+    assert status["ignored_faces"] == [0]
+    assert status["status"] in ("assigned", "ignored")
+    assert job.pending_review_count() == 1
+    assert job.list_assignments(include_unassigned=False)[0]["identity"] == "Maria_Das_Neves_De_Souza_E_Silva"

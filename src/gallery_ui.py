@@ -2,13 +2,16 @@
 
 Janela escura sem rolagem vertical: foto em destaque à esquerda (enquadramento
 ajustável, zoom, pan, tela cheia e menu de contexto), Photo Stack sempre
-visível com o preview do recorte alinhado à direita, painel de identidades com
-badges ``#N``/``+N`` dos crops da imagem e grafo pesquisável de agregados à
-direita. Logs recolhíveis por seta no rodapé.
+visível em grade compacta com o preview do recorte alinhado à direita, lista de
+identidades com badges ``#N``/``+N`` dos crops da imagem e grafo pesquisável de
+atribuídos à direita. Logs recolhíveis por seta no rodapé.
 
-Os recortes alinhados 112x112 são gravados pelo ``GalleryJob`` em
-``<output>/<Identidade>/`` somente após confirmação humana (botão "Confirmar
-identidade" ou Enter), nunca automaticamente na detecção.
+A associação é por identidade: ``1..9`` (linha superior QWERTY) ou clique num
+crop associam o recorte ``#N`` à identidade selecionada como pendente (``+N``),
+sem gravar nada. A confirmação humana em "Confirmar identidade" / "Salvar
+edição" ou ``Enter`` grava os recortes alinhados 112x112 pelo ``GalleryJob`` em
+``<output>/<Identidade>/``; os pendentes passam a aparecer como ``#N``
+(atribuído/gravado).
 
 A detecção roda em thread separada e conversa com o Tkinter somente por
 ``queue.Queue`` + ``after``: nenhum widget é tocado fora da thread principal.
@@ -20,13 +23,14 @@ import hashlib
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import cv2
 import numpy as np
@@ -37,9 +41,11 @@ if TYPE_CHECKING:
     from src.gallery_builder import DetectedFace, GalleryJob
 
 POLL_MS = 80
-WATCH_POLL_SEC = 2.0
-STACK_THUMB = (52, 52)
+WATCH_POLL_SEC = 1.0
+STACK_THUMB = (40, 40)
 STACK_PER_ROW = 4
+TILE_W = 64
+TILE_H = 58
 MAX_LOGS = 400
 MIN_ZOOM = 0.3
 MAX_ZOOM = 5.0
@@ -66,7 +72,8 @@ BGR_EDIT = (60, 178, 240)
 
 NEW_IDENTITY_PLACEHOLDER = "Nome Sobrenome [Sobrenome ...]"
 SEARCH_PLACEHOLDER = "Buscar identidade..."
-AGG_SEARCH_PLACEHOLDER = "Buscar agregados..."
+AGG_SEARCH_PLACEHOLDER = "Buscar atribuídos..."
+DIR_BUTTON_SUFFIX = "   (Selecionar Diretório)"
 
 
 def _bgr_to_photoimage(image: np.ndarray, max_size: tuple[int, int] | None = None) -> tk.PhotoImage:
@@ -112,23 +119,20 @@ def _open_in_explorer(path: Path) -> None:
             subprocess.Popen(["explorer", "/select,", str(path)])
         else:
             os.startfile(str(path))  # noqa: S606 - caminho local escolhido pelo operador
-    elif sys_platform() == "darwin":
+    elif sys.platform == "darwin":
         subprocess.Popen(["open", str(path.parent if path.is_file() else path)])
     else:
         subprocess.Popen(["xdg-open", str(path.parent if path.is_file() else path)])
 
 
-def sys_platform() -> str:
-    import sys
-
-    return sys.platform
-
-
-def _ellipsize_for_width(widget: tk.Misc, text: str, *, padding: int = 16) -> str:
+def _ellipsize_for_width(
+    widget: tk.Misc, text: str, *, padding: int = 12, suffix: str = DIR_BUTTON_SUFFIX,
+) -> str:
     """Abrevia o texto com '…' para caber na largura atual do widget."""
     available = int(widget.winfo_width()) - padding
     if available <= 20:
-        return text
+        # Antes do primeiro Configure, limita a largura pedida para não estourar o layout.
+        return text[:58] + "…" + suffix if len(text) > 58 + len(suffix) else text
     try:
         font = tkfont.Font(font=widget.cget("font"))
     except (tk.TclError, TypeError):
@@ -136,10 +140,7 @@ def _ellipsize_for_width(widget: tk.Misc, text: str, *, padding: int = 16) -> st
     if font.measure(text) <= available:
         return text
     # Preserva o prefixo da unidade (ex.: 'E:\') e o sufixo '(Selecionar Diretório)'.
-    suffix = "   (Selecionar Diretório)"
-    head = ""
-    if len(text) >= 3 and text[1:3] == ":\\":
-        head = text[:3]
+    head = text[:3] if len(text) >= 3 and text[1:3] == ":\\" else ""
     body = text[len(head):]
     suffix_fit = suffix if font.measure(head + "…" + suffix) <= available else ""
     budget = max(4, available - font.measure(head + "…" + suffix_fit))
@@ -168,11 +169,15 @@ class _ScrollFrame:
         self._bind_wheel(self.inner)
 
     def _on_configure(self, _event: Any = None) -> None:
-        bbox = self.canvas.bbox("all")
+        try:
+            bbox = self.canvas.bbox("all")
+        except tk.TclError:
+            return
         if bbox is None:
             return
         self.canvas.configure(scrollregion=bbox)
-        if bbox[3] > self.canvas.winfo_height() + 2:
+        canvas_h = self.canvas.winfo_height()
+        if bbox[3] > canvas_h + 2:
             if not self.vbar.winfo_ismapped():
                 self.vbar.pack(side="right", fill="y")
         elif self.vbar.winfo_ismapped():
@@ -195,23 +200,26 @@ class _ScrollFrame:
 
 
 class _DirectoryButton(tk.Frame):
-    """Botão que mostra a pasta monitorada com elipses e abre o seletor."""
+    """Botão que mostra a pasta atual com elipses e abre o seletor de diretório."""
 
-    def __init__(self, parent: tk.Misc, app: GalleryApp) -> None:
-        super().__init__(parent, bg=CARD, highlightthickness=1, highlightbackground=FIELD_BORDER)
-        self.app = app
-        self.label = tk.Label(
-            self, bg=FIELD, fg=INK, font=("Segoe UI", 9), anchor="w", padx=8, pady=3, cursor="hand2",
-        )
-        self.label.pack(fill="x")
-        for widget in (self, self.label):
-            widget.bind("<Button-1>", lambda _event: self.app._change_input_dir())
-            widget.bind("<Configure>", lambda _event: self.refresh())
+    def __init__(self, parent, *, app, path_getter, on_click):
+        super().__init__(parent, bg=FIELD, highlightthickness=1, highlightbackground=FIELD_BORDER, cursor="hand2")
+        self.app, self.path_getter, self.on_click = app, path_getter, on_click
+        icon = tk.Label(self, text="📁", bg=FIELD, fg=SELECTED, font=("Segoe UI Emoji", 10), padx=6)
+        icon.pack(side="left")
+        action = tk.Label(self, text="Alterar", bg=ACCENT, fg="#ffffff", font=("Segoe UI", 8, "bold"), padx=10, pady=3)
+        action.pack(side="right", padx=3, pady=3)
+        self.label = tk.Label(self, bg=FIELD, fg=INK, font=("Segoe UI", 9), anchor="w", width=1)
+        self.label.pack(side="left", fill="x", expand=True)
+        for widget in (self, icon, action, self.label):
+            widget.bind("<Button-1>", lambda _e: self.on_click())
+            widget.bind("<Enter>", lambda _e: (self.configure(highlightbackground=ACCENT), action.configure(bg=ACCENT_HOVER)))
+            widget.bind("<Leave>", lambda _e: (self.configure(highlightbackground=FIELD_BORDER), action.configure(bg=ACCENT)))
+        self.label.bind("<Configure>", lambda _e: self.refresh())
         app.dir_buttons.append(self)
 
-    def refresh(self) -> None:
-        text = f"{self.app.job.input_dir}   (Selecionar Diretório)"
-        self.label.configure(text=_ellipsize_for_width(self.label, text))
+    def refresh(self):
+        self.label.configure(text=_ellipsize_for_width(self.label, str(self.path_getter()), padding=8, suffix=""))
 
 
 class _IdentityList(ttk.Frame):
@@ -219,71 +227,92 @@ class _IdentityList(ttk.Frame):
 
     Expõe a API de ``tk.Listbox`` usada pela aplicação (``get``, ``curselection``,
     ``selection_set``, ``selection_clear``, ``see``, ``activate``, ``size``), mas
-    permite clicar em cada badge ``#N`` para remover o crop da identidade.
+    permite clicar em cada badge ``#N``/``+N`` para remover o crop da identidade.
     """
 
     def __init__(self, parent: tk.Misc, app: GalleryApp) -> None:
         super().__init__(parent, style="TFrame")
         self.app = app
-        self.scroll = _ScrollFrame(self, bg=FIELD, height=120)
+        self.scroll = _ScrollFrame(self, bg=FIELD, height=80)
         self.scroll.frame.pack(fill="both", expand=True)
         self.inner = self.scroll.inner
-        self._entries: list[tuple[str, list[tuple[str, str, int]]]] = []
+        self._entries: list[tuple[str, list[tuple[str, str, int, int]]]] = []
         self._selected = -1
+        self._selected_identity: str | None = None
 
-    def render(self, entries: list[tuple[str, list[tuple[str, str, int]]]]) -> None:
-        """Renderiza ``(identidade, [(texto, kind, face_index), ...])``."""
+    def _render_full(
+        self,
+        entries: list[tuple[str, list[tuple[str, str, int, int]]]],
+        selected: str | None = None,
+    ) -> None:
+        """Renderiza ``(identidade, [(texto, kind, face_index, record_index), ...])``."""
         self._entries = entries
-        if self._selected >= len(entries):
+        self._selected_identity = selected
+        names = [item[0] for item in entries]
+        if selected in names:
+            self._selected = names.index(selected)
+        elif self._selected >= len(entries):
             self._selected = len(entries) - 1
+        if 0 <= self._selected < len(names):
+            self._selected_identity = names[self._selected]
+        else:
+            self._selected_identity = None
+
         for widget in self.inner.winfo_children():
             widget.destroy()
         if not entries:
             tk.Label(self.inner, text="Nenhuma identidade.", bg=FIELD, fg=MUTED,
-                     font=("Segoe UI", 9), anchor="w", padx=8, pady=6).pack(fill="x")
+                     font=("Segoe UI", 9), anchor="w", padx=8, pady=5).pack(fill="x")
             self.scroll._on_configure()
             return
         for pos, (identity, badges) in enumerate(entries):
-            selected = pos == self._selected
-            bg = "#354657" if selected else FIELD
+            is_selected = pos == self._selected
+            bg = "#354657" if is_selected else FIELD
             row = tk.Frame(self.inner, bg=bg, highlightthickness=0)
             row.pack(fill="x", padx=2, pady=1)
             name = tk.Label(
-                row, text=identity, bg=bg, fg=INK if selected else MUTED,
-                font=("Segoe UI", 9, "bold" if selected else "normal"),
+                row, text=identity, bg=bg, fg=INK if is_selected else MUTED,
+                font=("Segoe UI", 9, "bold" if is_selected else "normal"),
                 anchor="w", cursor="hand2",
             )
-            name.pack(side="left", padx=(6, 4), pady=3)
+            name.pack(side="left", padx=(6, 4), pady=2)
             for command in (name, row):
                 command.bind("<Button-1>", lambda _e, ident=identity: self._on_name(ident))
                 command.bind("<Button-3>", lambda e, ident=identity: self.app._identity_context_menu(ident, e))
-            for text, kind, face_index in badges:
+            for text, kind, face_index, record_index in badges:
                 badge = tk.Label(
                     row, text=text, bg="#234b36" if kind == "agg" else EDIT_BG,
                     fg=SUCCESS if kind == "agg" else SELECTED,
                     font=("Segoe UI", 8, "bold"), padx=4, pady=1, cursor="hand2",
                 )
                 badge.pack(side="left", padx=(0, 3))
-                badge.bind("<Button-1>", lambda _e, ident=identity, k=kind, idx=face_index:
-                           self.app._on_badge_click(ident, k, idx))
+                badge.bind(
+                    "<Button-1>",
+                    lambda _e, ident=identity, k=kind, idx=face_index, rec=record_index:
+                    self.app._on_badge_click(ident, k, idx, rec),
+                )
                 badge.bind("<Button-3>", lambda e, ident=identity: self.app._identity_context_menu(ident, e))
         self.scroll._on_configure()
 
     def _on_name(self, identity: str) -> None:
-        if identity in [item[0] for item in self._entries]:
-            self._selected = [item[0] for item in self._entries].index(identity)
+        names = [item[0] for item in self._entries]
+        if identity in names:
+            self._selected = names.index(identity)
+            self._selected_identity = identity
             self.event_generate("<<ListboxSelect>>")
             self.app._on_identity_name_click(identity)
 
-    def get(self, first: int, last: int | None = None) -> str | tuple[str, ...]:
-        texts = [identity + "   " + " ".join(b[0] for b in badges) for identity, badges in self._entries]
-        if first < 0:
-            first = max(0, len(texts) + first)
+    def get(self, first: int | str, last: int | str | None = None) -> str | tuple[str, ...]:
+        texts = [identity for identity, _ in self._entries]
+        first_i = len(texts) - 1 if first == "end" else int(first)
+        if first_i < 0:
+            first_i = max(0, len(texts) + first_i)
         if last is None:
-            return texts[first] if 0 <= first < len(texts) else ""
-        if last < 0:
-            last = max(0, len(texts) + last)
-        return tuple(texts[first:last + 1])
+            return texts[first_i] if 0 <= first_i < len(texts) else ""
+        last_i = len(texts) - 1 if last == "end" else int(last)
+        if last_i < 0:
+            last_i = max(0, len(texts) + last_i)
+        return tuple(texts[max(0, first_i):last_i + 1])
 
     def size(self) -> int:
         return len(self._entries)
@@ -294,20 +323,44 @@ class _IdentityList(ttk.Frame):
     def selection_set(self, first: int, last: int | None = None) -> None:
         if 0 <= first < len(self._entries):
             self._selected = first
+            self._selected_identity = self._entries[first][0]
 
     def selection_clear(self, first: int = 0, last: int | None = None) -> None:
         self._selected = -1
+        self._selected_identity = None
 
     def activate(self, index: int) -> None:
         self.selection_set(index)
 
-    def see(self, index: int) -> None:
-        if 0 <= index < len(self._entries):
-            self._selected = index
+    def see(self, index):
+        rows = self.inner.winfo_children()
+        if not 0 <= index < len(rows):
+            return
+        self.update_idletasks()
+        canvas, total = self.scroll.canvas, self.inner.winfo_reqheight()
+        row, height = rows[index], canvas.winfo_height()
+        if total <= height:
+            return
+        if row.winfo_y() < canvas.canvasy(0):
+            canvas.yview_moveto(row.winfo_y() / total)
+        elif row.winfo_y() + row.winfo_height() > canvas.canvasy(0) + height:
+            canvas.yview_moveto((row.winfo_y() + row.winfo_height() - height) / total)
+
+    def render(self, entries, selected=None):
+        names = [item[0] for item in entries]
+        if selected in names:
+            self._selected = names.index(selected)
+        elif self._selected >= len(entries):
+            self._selected = len(entries) - 1
+        signature = repr((entries, self._selected))
+        if signature == getattr(self, "_signature", None):
+            return
+        self._signature = signature
+        self._render_full(entries, selected)
 
 
 class GalleryApp:
-    """Janela principal: foto em destaque, Photo Stack, identidades e agregados."""
+    """Janela principal: foto em destaque, Photo Stack, identidades e atribuídos."""
 
     def __init__(self, root: tk.Tk, job: GalleryJob) -> None:
         self.root = root
@@ -344,9 +397,10 @@ class GalleryApp:
         self._drag_canvas: tk.Canvas | None = None
 
         self.stack_expanded = True  # Photo Stack sempre visível
-        self.staged: dict[str, set[int]] = {}  # identidade -> índices de rosto associados (não gravados)
+        self.staged: dict[str, set[int]] = {}  # identidade -> índices de crop associados (não gravados)
         self._crop_user_selected = False
         self._identity_display: list[str] = []
+        self._last_identity: str | None = None
         self.dir_buttons: list[_DirectoryButton] = []
         self.pending_identities: set[str] = set()
         self.assigned_records: list[dict[str, Any]] = []
@@ -371,11 +425,14 @@ class GalleryApp:
 
         self._build_ui()
         self._bind_shortcuts()
+        self._build_extras()
         if hasattr(job, "log_callback"):
             job.log_callback = lambda message: self.events.put(("log", message))
         self._log(f"Entrada: {job.input_dir}")
         self._log(f"Saída: {job.output_dir}")
         self._log("Iniciando detecção offline com YuNet…")
+        self.job.sync_input_files()
+        self._sync_queue()
         self._refresh_identities()
         self._refresh_assignments()
         self._refresh_counters()
@@ -387,7 +444,7 @@ class GalleryApp:
     def _build_ui(self) -> None:
         self.root.title("Face Gallery Manager")
         self.root.geometry("1360x820")
-        self.root.minsize(1020, 680)
+        self.root.minsize(1180, 770)
         self.root.configure(bg=BG)
 
         style = ttk.Style(self.root)
@@ -421,14 +478,17 @@ class GalleryApp:
         ttk.Label(head_row, textvariable=self.status_var, style="Status.TLabel").pack(side="right")
         ttk.Label(header, text="Galerie facial - Gerenciamento de identidades", background=HEADER, foreground=MUTED, font=("Segoe UI", 9)).pack(anchor="w", pady=(1, 0))
         self.paths_var = tk.StringVar()
+        self.paths_label = ttk.Label(header, background=HEADER, foreground=MUTED, font=("Segoe UI", 8))
+        self.paths_label.pack(anchor="w", fill="x", pady=(1, 0))
+        self.paths_label.bind("<Configure>", lambda _event: self._refresh_paths_label())
+        self.paths_var.trace_add("write", lambda *_: self._refresh_paths_label())
         self._update_paths_var()
-        ttk.Label(header, textvariable=self.paths_var, background=HEADER, foreground=MUTED, font=("Segoe UI", 8)).pack(anchor="w", pady=(1, 0))
 
         # Corpo sem rolagem vertical: o canvas e as listas se ajustam à janela.
         body = ttk.Frame(self.root, style="TFrame")
         body.pack(fill="both", expand=True)
 
-        progress_head = ttk.Frame(body, padding=(14, 5, 14, 0))
+        progress_head = ttk.Frame(body, padding=(14, 4, 14, 0))
         progress_head.pack(fill="x")
         self.progress_title = tk.StringVar(value="Imagem 0 de 0")
         self.progress_pct = tk.StringVar(value="0% concluído")
@@ -436,9 +496,9 @@ class GalleryApp:
         ttk.Label(progress_head, textvariable=self.progress_pct, foreground=MUTED, font=("Segoe UI", 9)).pack(side="right", padx=(0, 8))
         self.finish_btn = ttk.Button(progress_head, text="Finalizar", style="Accent.TButton", command=self._finish)
         self.progress = ttk.Progressbar(body, mode="determinate", maximum=100)
-        self.progress.pack(fill="x", padx=14, pady=(4, 4))
+        self.progress.pack(fill="x", padx=14, pady=(3, 3))
 
-        counters = ttk.Frame(body, padding=(14, 0, 14, 3))
+        counters = ttk.Frame(body, padding=(14, 0, 14, 2))
         counters.pack(fill="x")
         self.counter_vars: dict[str, tk.StringVar] = {}
         for label, key in (("Processadas", "processed"), ("Com rosto", "with_face"), ("Sem rosto", "no_face"), ("Erros", "errors"), ("Atribuídas", "assigned")):
@@ -454,7 +514,7 @@ class GalleryApp:
         self.edit_banner = tk.Frame(body, bg=EDIT_BG, highlightthickness=1, highlightbackground=SELECTED)
         self.edit_banner_label = tk.Label(
             self.edit_banner, text="", bg=EDIT_BG, fg=SELECTED,
-            font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=5,
+            font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=4,
         )
         self.edit_banner_label.pack(fill="x")
 
@@ -480,22 +540,27 @@ class GalleryApp:
         self.frame_edit_btn.pack(side="right", padx=(3, 0))
         ttk.Button(photo_head, text="Ajustar", command=self._reset_framing).pack(side="right", padx=(3, 0))
 
-        self.photo_dir_btn = _DirectoryButton(center, self)
-        self.photo_dir_btn.grid(row=1, column=0, sticky="ew", pady=(0, 4))
-
-        # Altura mínima pequena; o grid expande o canvas ao espaço livre disponível.
-        self.canvas = tk.Canvas(center, bg=PHOTO_BG, highlightthickness=1, highlightbackground=BORDER, height=140, takefocus=1)
-        self.canvas.grid(row=3, column=0, sticky="nsew", pady=(0, 2))
-        self._bind_photo_canvas(self.canvas)
-        self.canvas.bind("<Configure>", lambda _event: self.root.after_idle(self._render_photo))
+        self.photo_dir_btn = _DirectoryButton(
+            center, app=self, path_getter=lambda: self.job.input_dir, on_click=self._change_input_dir,
+        )
+        self.photo_dir_btn.grid(row=1, column=0, sticky="ew", pady=(0, 2))
 
         self.framing_hint = tk.Label(
             center, text="", bg=CARD, fg=SELECTED, font=("Segoe UI", 8), anchor="w",
         )
         self.framing_hint.grid(row=2, column=0, sticky="ew")
 
+        # Altura mínima pequena; o grid expande o canvas ao espaço livre disponível.
+        self.canvas = tk.Canvas(
+            center, bg=PHOTO_BG, highlightthickness=1, highlightbackground=BORDER,
+            height=100, takefocus=1,
+        )
+        self.canvas.grid(row=3, column=0, sticky="nsew", pady=(0, 2))
+        self._bind_photo_canvas(self.canvas)
+        self.canvas.bind("<Configure>", lambda _event: self.root.after_idle(self._render_photo))
+
         meta = ttk.Frame(center, style="Card.TFrame")
-        meta.grid(row=4, column=0, sticky="ew", pady=(1, 3))
+        meta.grid(row=4, column=0, sticky="ew", pady=(1, 2))
         self.photo_dims = ttk.Label(meta, text="", style="Muted.TLabel")
         self.photo_dims.pack(side="left")
         self.photo_name = ttk.Label(meta, text="", style="Muted.TLabel")
@@ -506,7 +571,7 @@ class GalleryApp:
         stack_head = ttk.Frame(stack_zone, style="Card.TFrame")
         stack_head.pack(fill="x", pady=(0, 2))
         ttk.Label(stack_head, text="Photo Stack", style="Section.TLabel").pack(side="left")
-        ttk.Label(stack_head, text="Sempre visível · 1-9 associa o crop à identidade selecionada", style="Muted.TLabel").pack(side="left", padx=10)
+        ttk.Label(stack_head, text="Sempre visível · 1-9 associa o crop à identidade selecionada", style="Muted.TLabel").pack(side="left", padx=8)
         ttk.Label(stack_head, text="Preview do recorte alinhado", style="Section.TLabel").pack(side="right")
 
         stack_row = tk.Frame(stack_zone, bg=CARD)
@@ -522,96 +587,94 @@ class GalleryApp:
         self.preview_box = tk.Frame(preview, bg=CARD)
         self.preview_box.pack(fill="x", pady=(4, 2))
         self.preview_photo: tk.PhotoImage | None = None
-        self.preview_info = tk.Label(preview, text="Selecione um crop para ver o recorte.", bg=CARD, fg=MUTED,
-                                     font=("Segoe UI", 8), anchor="w", justify="left", wraplength=190)
+        self.preview_info = tk.Label(
+            preview, text="Selecione um crop para ver o recorte.", bg=CARD, fg=MUTED,
+            font=("Segoe UI", 8), anchor="w", justify="left", wraplength=190,
+        )
         self.preview_info.pack(fill="x", pady=(0, 4))
         self._render_stack()
         self._render_preview()
 
-        # Direita: identidades e grafo de agregados.
+        # Direita: identidades e grafo de atribuídos.
         side = ttk.Frame(main, style="Card.TFrame", padding=10)
         side.grid(row=0, column=1, sticky="nsew")
         side.rowconfigure(2, weight=1)
-        side.rowconfigure(4, weight=2)
+        side.rowconfigure(7, weight=2)
         side.columnconfigure(0, weight=1)
 
         ttk.Label(side, text="Identidade", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         self.search_var = tk.StringVar()
         self.search_entry = ttk.Entry(side, textvariable=self.search_var)
-        self.search_entry.grid(row=1, column=0, sticky="ew", pady=(4, 4))
+        self.search_entry.grid(row=1, column=0, sticky="ew", pady=(3, 3))
         self._set_entry_placeholder(self.search_entry, self.search_var, SEARCH_PLACEHOLDER)
 
         list_frame = ttk.Frame(side, style="Card.TFrame")
-        list_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 6))
+        list_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 4))
         list_frame.columnconfigure(0, weight=1)
         list_frame.rowconfigure(0, weight=1)
-        self.identity_list = tk.Listbox(
-            list_frame, selectmode="browse", activestyle="none", font=("Segoe UI", 9),
-            bg=FIELD, fg=INK, selectbackground=ACCENT, selectforeground="#ffffff",
-            highlightthickness=1, highlightbackground=FIELD_BORDER, relief="flat", exportselection=False,
-        )
+        self.identity_list = _IdentityList(list_frame, self)
         self.identity_list.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.identity_list.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.identity_list.configure(yscrollcommand=scroll.set)
         self.identity_list.bind("<<ListboxSelect>>", self._on_identity_selected)
-        self.identity_list.bind("<Button-1>", self._on_identity_click)
         self.search_var.trace_add("write", lambda *_: self._refresh_identities())
 
         form = ttk.Frame(side, style="Card.TFrame")
-        form.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        form.grid(row=3, column=0, sticky="ew", pady=(0, 4))
         form.columnconfigure(0, weight=1)
-        ttk.Label(form, text="Nova identidade", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        ttk.Label(form, text="Nova identidade", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 3))
         self.new_identity_var = tk.StringVar()
         self.new_identity_entry = ttk.Entry(form, textvariable=self.new_identity_var)
-        self.new_identity_entry.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.new_identity_entry.grid(row=1, column=0, sticky="ew", pady=(0, 3))
         self._set_entry_placeholder(self.new_identity_entry, self.new_identity_var, NEW_IDENTITY_PLACEHOLDER)
-        ttk.Label(form, text="1 campo: 'thiago souza silva' -> Thiago_Souza_Silva (sem limite de sobrenomes)", style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(form, text="1 campo: 'thiago souza silva' -> Thiago_Souza_Silva (sem limite de sobrenomes)", style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=(0, 3))
         ttk.Button(form, text="Criar identidade", style="Accent.TButton", command=self._create_identity).grid(row=3, column=0, sticky="ew")
 
-        # Grafo de agregados com busca, seleção em árvore e ações de diretório.
+        # Grafo de atribuídos com busca, seleção em árvore e "Selecionar Diretório".
         agg_head = ttk.Frame(side, style="Card.TFrame")
-        agg_head.grid(row=4, column=0, sticky="ew", pady=(0, 4))
-        agg_head.columnconfigure(0, weight=1)
-        ttk.Label(agg_head, text="Agregados", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        agg_head.grid(row=4, column=0, sticky="ew", pady=(3, 1))
+        agg_head.columnconfigure(2, weight=1)
+        ttk.Label(agg_head, text="Atribuídos", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         self.assigned_count = ttk.Label(agg_head, text="0", style="Muted.TLabel")
-        self.assigned_count.grid(row=0, column=1, sticky="e", padx=(0, 6))
-        ttk.Button(agg_head, text="Abrir pasta", command=self._open_output_dir).grid(row=0, column=2, padx=(0, 4))
-        ttk.Button(agg_head, text="Editar", command=self._change_output_dir).grid(row=0, column=3)
+        self.assigned_count.grid(row=0, column=1, sticky="e", padx=(4, 4))
+        self.agg_dir_btn = _DirectoryButton(
+            agg_head, app=self, path_getter=lambda: self.job.output_dir, on_click=self._change_output_dir,
+        )
+        self.agg_dir_btn.grid(row=0, column=2, sticky="ew")
 
         self.agg_search_var = tk.StringVar()
         self.agg_search_entry = ttk.Entry(side, textvariable=self.agg_search_var)
-        self.agg_search_entry.grid(row=5, column=0, sticky="ew", pady=(2, 4))
+        self.agg_search_entry.grid(row=5, column=0, sticky="ew", pady=(2, 3))
         self._set_entry_placeholder(self.agg_search_entry, self.agg_search_var, AGG_SEARCH_PLACEHOLDER)
         self.agg_search_var.trace_add("write", lambda *_: self._refresh_assignments())
 
         agg_tools = ttk.Frame(side, style="Card.TFrame")
-        agg_tools.grid(row=6, column=0, sticky="ew", pady=(0, 4))
+        agg_tools.grid(row=6, column=0, sticky="ew", pady=(0, 3))
         self.select_all_btn = ttk.Button(agg_tools, text="Selecionar todos", command=self._select_all_agg)
         self.select_all_btn.pack(side="left")
 
-        agg_scroll = self._make_scrollable(side, bg=FIELD, height=200)
+        agg_scroll = _ScrollFrame(side, bg=FIELD, height=100)
         agg_scroll.frame.grid(row=7, column=0, sticky="nsew")
         self.graph_frame = agg_scroll.inner
 
         abtns = ttk.Frame(side, style="Card.TFrame")
-        abtns.grid(row=8, column=0, sticky="ew", pady=(6, 0))
-        abtns.columnconfigure(0, weight=1)
+        abtns.grid(row=8, column=0, sticky="ew", pady=(5, 0))
+        abtns.columnconfigure(0, weight=1, uniform="agg_actions")
+        abtns.columnconfigure(1, weight=1, uniform="agg_actions")
         self.edit_assigned_btn = ttk.Button(abtns, text="Editar selecionados", style="Accent.TButton", command=self._start_edit_mode)
-        self.edit_assigned_btn.grid(row=0, column=0, sticky="ew")
-        ttk.Button(abtns, text="Desagregar", command=self._unassign_selected).grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.edit_assigned_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.unassign_btn = ttk.Button(abtns, text="Desagregar", command=self._unassign_selected)
+        self.unassign_btn.grid(row=0, column=1, sticky="ew")
 
         # Ações sempre visíveis (fora da área rolável).
-        actions = ttk.Frame(self.root, padding=(16, 6, 16, 6))
+        actions = ttk.Frame(self.root, padding=(16, 5, 16, 5))
         actions.pack(fill="x")
         actions.columnconfigure(0, weight=1)
         actions.columnconfigure(1, weight=1)
         self.ignore_btn = ttk.Button(actions, text="Ignorar (Espaço)", command=self._ignore_current)
         self.ignore_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.assign_btn = ttk.Button(actions, text="Confirmar identidade (Enter)", style="Accent.TButton", command=self._assign_selected)
+        self.assign_btn = ttk.Button(actions, text="Confirmar identidade (Enter)", style="Accent.TButton", command=self._confirm)
         self.assign_btn.grid(row=0, column=1, sticky="ew")
         nav = ttk.Frame(actions)
-        nav.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        nav.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         ttk.Button(nav, text="◀ Anterior", command=self._prev_photo).pack(side="left")
         ttk.Button(nav, text="Próxima ▶", command=self._next_photo).pack(side="left", padx=6)
         self.nav_label = ttk.Label(nav, text="0 / 0", foreground=MUTED, font=("Segoe UI", 9))
@@ -620,7 +683,7 @@ class GalleryApp:
         self.cancel_edit_btn.pack(side="right")
 
         # Logs recolhíveis por seta (começa fechado, sempre visível).
-        log_panel = ttk.Frame(self.root, padding=(16, 0, 16, 8))
+        log_panel = ttk.Frame(self.root, padding=(16, 0, 16, 6))
         log_panel.pack(fill="x")
         self.log_toggle = tk.Button(
             log_panel, text="▸ Logs do processamento (0)", command=self._toggle_logs,
@@ -638,37 +701,6 @@ class GalleryApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    class _ScrollFrame:
-        """Container com rolagem vertical para manter todos os widgets acessíveis."""
-
-        def __init__(self, parent: tk.Misc, *, bg: str, height: int | None = None) -> None:
-            self.frame = tk.Frame(parent, bg=bg, highlightthickness=0)
-            self.canvas = tk.Canvas(self.frame, bg=bg, highlightthickness=0, bd=0, height=height)
-            self.vbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
-            self.canvas.configure(yscrollcommand=self.vbar.set)
-            self.vbar.pack(side="right", fill="y")
-            self.canvas.pack(side="left", fill="both", expand=True)
-            self.inner = ttk.Frame(self.canvas, style="TFrame")
-            self.window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-            self.inner.bind("<Configure>", self._on_configure)
-            self.canvas.bind("<Configure>", self._on_canvas_configure)
-            self._bind_wheel(self.canvas)
-            self._bind_wheel(self.inner)
-
-        def _on_configure(self, _event: Any = None) -> None:
-            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-
-        def _on_canvas_configure(self, event: Any) -> None:
-            self.canvas.itemconfigure(self.window_id, width=event.width)
-
-        def _bind_wheel(self, widget: tk.Misc) -> None:
-            def on_wheel(event: Any) -> None:
-                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-            widget.bind("<MouseWheel>", on_wheel)
-
-    def _make_scrollable(self, parent: tk.Misc, *, bg: str, height: int | None = None) -> _ScrollFrame:
-        return self._ScrollFrame(parent, bg=bg, height=height)
-
     # ----------------------------------------------------------------- Helpers
 
     @staticmethod
@@ -685,7 +717,10 @@ class GalleryApp:
         entry.bind("<FocusOut>", on_out)
 
     def _search_active(self) -> bool:
-        return self.root.focus_get() in (self.search_entry, self.new_identity_entry, self.agg_search_entry)
+        focused = self.root.focus_get()
+        return isinstance(focused, (tk.Entry, ttk.Entry, tk.Text)) or focused in (
+            self.search_entry, self.new_identity_entry, self.agg_search_entry,
+        )
 
     def _focus_photo(self) -> None:
         """Devolve o foco à foto para que 1-9, Espaço e Enter ajam sobre os rostos."""
@@ -696,18 +731,17 @@ class GalleryApp:
 
     def _update_paths_var(self) -> None:
         self.paths_var.set(f"Entrada: {self.job.input_dir}  |  Saida: {self.job.output_dir}")
+        for button in self.dir_buttons:
+            button.refresh()
 
-    def _log(self, message: str) -> None:
-        line = f"[{_timestamp()}] {message}\n"
-        self.log_count += 1
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line)
-        lines = int(self.log_text.index("end-1c").split(".")[0])
-        if lines > MAX_LOGS:
-            self.log_text.delete("1.0", f"{lines - MAX_LOGS}.0")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-        self._update_log_toggle()
+    def _refresh_paths_label(self) -> None:
+        text = self.paths_var.get()
+        self.paths_label.configure(text=_ellipsize_for_width(self.paths_label, text, padding=30, suffix=""))
+
+    def _log(self, message):
+        self.log_lines = (self.log_lines + [f"[{_timestamp()}] {message}"])[-MAX_LOGS:]
+        self.log_count = len(self.log_lines)
+        self._render_logs()
 
     def _update_log_toggle(self) -> None:
         arrow = "▾" if self.log_visible else "▸"
@@ -721,13 +755,8 @@ class GalleryApp:
             self.log_frame.pack_forget()
         self._update_log_toggle()
 
-    def _open_output_dir(self) -> None:
-        self.job.output_dir.mkdir(parents=True, exist_ok=True)
-        _open_in_explorer(self.job.output_dir)
-        self._log(f"Pasta dos agregados aberta: {self.job.output_dir}")
-
     def _change_output_dir(self) -> None:
-        chosen = filedialog.askdirectory(title="Escolher pasta da galeria (agregados)", initialdir=str(self.job.output_dir))
+        chosen = filedialog.askdirectory(title="Escolher pasta da galeria (atribuídos)", initialdir=str(self.job.output_dir))
         if not chosen:
             return
         self._switch_job(self.job.input_dir, Path(chosen))
@@ -765,15 +794,20 @@ class GalleryApp:
         self.current_image = None
         self.current_faces = []
         self.selected_indices.clear()
+        self.staged.clear()
+        self._crop_user_selected = False
         self.assigned_face_indices.clear()
         self.ignored_face_indices.clear()
         self.agg_selected.clear()
         self.faces_by_path.clear()
         self.face_photos.clear()
         self.view_state.clear()
+        self.pending_identities.clear()
         self._done_announced = False
+        self.job.sync_input_files()
         self._update_paths_var()
         self._log(f"Diretório alterado. Entrada: {input_dir} | Saída: {output_dir}")
+        self._sync_queue()
         self._refresh_identities()
         self._refresh_assignments()
         self._refresh_counters()
@@ -788,15 +822,30 @@ class GalleryApp:
         self.root.bind("<Down>", self._key_identity_down)
         self.root.bind("<space>", self._key_space)
         self.root.bind("<Return>", self._key_enter)
+        self.root.bind("<Escape>", self._key_escape)
+        self.root.bind("<Delete>", self._key_delete)
         self.root.bind("<F11>", self._key_fullscreen)
         self.root.bind("<Control-0>", self._key_reset_framing)
         for key in ("<plus>", "<KP_Add>", "<minus>", "<KP_Subtract>"):
             self.root.bind(key, self._key_zoom)
         for n in range(1, 10):
-            self.root.bind(str(n), lambda e, i=n - 1: self._key_select_rank(e, i))
-            self.root.bind(f"<Shift-{n}>", lambda e, i=n - 1: self._key_select_rank(e, i, additive=True))
+            # Apenas linha superior QWERTY ('1'..'9'); numpad usa 'KP_1'..'KP_9'.
+            self.root.bind(str(n), lambda _e, i=n - 1: self._key_number(i))
+            self.root.bind(f"<Shift-{n}>", lambda _e, i=n - 1: self._key_select_rank(i, additive=True))
         for entry in (self.search_entry, self.agg_search_entry, self.new_identity_entry):
             entry.bind("<Escape>", lambda _e: self._focus_photo())
+
+    def _key_number(self, rank: int) -> str | None:
+        if self._search_active():
+            return None
+        self._on_rank_key(rank)
+        return "break"
+
+    def _key_select_rank(self, event: Any, rank: int, *, additive: bool = False) -> str | None:
+        if self._search_active():
+            return None
+        self._select_face_by_confidence_rank(rank, additive=additive)
+        return "break"
 
     def _key_prev(self, event: Any) -> str | None:
         if self._search_active():
@@ -810,20 +859,20 @@ class GalleryApp:
         self._next_photo()
         return "break"
 
-    def _key_identity_up(self, event: Any) -> str | None:
-        if self.root.focus_get() is self.new_identity_entry:
-            return None
-        self._move_identity_selection(-1)
-        return "break"
+    def _key_identity_up(self, event):
+        return self._key_identity(-1)
 
-    def _key_identity_down(self, event: Any) -> str | None:
-        if self.root.focus_get() is self.new_identity_entry:
+    def _key_identity_down(self, event):
+        return self._key_identity(1)
+
+    def _key_identity(self, delta):
+        if isinstance(self.root.focus_get(), tk.Text):
             return None
-        self._move_identity_selection(1)
+        self._move_identity_selection(delta)
         return "break"
 
     def _key_space(self, event: Any) -> str | None:
-        if self._search_active() or self.edit_mode:
+        if self._search_active():
             return None
         self._ignore_current()
         return "break"
@@ -837,12 +886,24 @@ class GalleryApp:
             return "break"
         if isinstance(focused, (tk.Button, ttk.Button)) and focused is not self.assign_btn:
             return None  # Enter aciona o botão com foco; não dispara confirmação extra
-        if self.edit_mode:
-            self._save_edit()
-            return "break"
-        self._assign_selected()
+        self._confirm()
         if focused in (self.search_entry, self.agg_search_entry):
             self._focus_photo()
+        return "break"
+
+    def _key_escape(self, event):
+        if self.fullscreen_window is not None:
+            self._close_fullscreen()
+        elif self.edit_mode:
+            self._cancel_edit()
+        else:
+            self._focus_photo()
+        return "break"
+
+    def _key_delete(self, event: Any) -> str | None:
+        if self._search_active():
+            return None
+        self._delete_selected_crop()
         return "break"
 
     def _key_fullscreen(self, event: Any) -> str | None:
@@ -860,14 +921,8 @@ class GalleryApp:
         self._adjust_zoom(factor)
         return "break"
 
-    def _key_select_rank(self, event: Any, rank: int, *, additive: bool = False) -> str | None:
-        if self._search_active():
-            return None
-        self._select_face_by_confidence_rank(rank, additive=additive)
-        return "break"
-
     def _ordered_face_indices(self) -> list[int]:
-        """Ordem por confiança sempre válida para ``current_faces`` (evita índice obsoleto)."""
+        """Ordem por confiança sempre válida para ``current_faces``."""
         n = len(self.current_faces)
         valid = [i for i in self.confidence_order if 0 <= i < n]
         if len(valid) != n or len(set(valid)) != n:
@@ -877,6 +932,7 @@ class GalleryApp:
         return valid
 
     def _select_face_by_confidence_rank(self, rank: int, *, additive: bool = False) -> None:
+        """Shift+1..9: soma à seleção apenas para inspeção (sem associar)."""
         ordered = self._ordered_face_indices()
         if rank >= len(ordered):
             return
@@ -890,48 +946,28 @@ class GalleryApp:
             self.selected_indices = {idx}
         self._show_current()
 
-    def _move_identity_selection(self, delta: int) -> None:
+    def _move_identity_selection(self, delta):
         size = self.identity_list.size()
-        if size <= 0:
+        if not size:
             return
-        cur = self.identity_list.curselection()
-        idx = cur[0] if cur else 0
-        idx = max(0, min(size - 1, idx + delta))
-        self.identity_list.selection_clear(0, "end")
-        self.identity_list.selection_set(idx)
-        self.identity_list.see(idx)
-        self.identity_list.activate(idx)
+        current = self.identity_list.curselection()
+        index = max(0, min(size - 1, (current[0] if current else 0) + delta))
+        identity = self.identity_list.get(index)
+        if self._typed_identity():
+            self._clear_new_identity_field()
+        self._last_identity = identity
+        self.identity_list.selection_set(index)
+        self._refresh_identities()
+        self.identity_list.see(index)
 
     # ------------------------------------------------------------- Identity
 
-    def _refresh_identities(self) -> None:
-        from src.gallery_builder import normalize_identity
-
-        identities = sorted(set(self.job.identities()) | self.pending_identities)
-        query = self.search_var.get().strip()
-        if query == SEARCH_PLACEHOLDER:
-            query = ""
-        query_norm = query.casefold().replace("_", " ").strip()
-        if query_norm:
-            qtokens = [t for t in query_norm.split() if t]
-            filtered = [i for i in identities if all(t in i.casefold().replace("_", " ") for t in qtokens)]
-            identities_to_show = filtered or identities
-        else:
-            identities_to_show = identities
-
-        current = self.identity_list.curselection()
-        selected = self.identity_list.get(current[0]) if current else None
+    def _identity_options(self) -> list[str]:
+        identities = set(self.job.identities()) | self.pending_identities | set(self.staged)
         typed = self._typed_identity()
-        self.identity_list.delete(0, "end")
-        for identity in identities_to_show:
-            self.identity_list.insert("end", identity)
-        target = typed or selected
-        if target in identities_to_show:
-            i = identities_to_show.index(target)
-            self.identity_list.selection_set(i)
-            self.identity_list.see(i)
-        elif identities_to_show:
-            self.identity_list.selection_set(0)
+        if typed:
+            identities.add(typed)
+        return sorted(identities)
 
     def _typed_identity(self) -> str | None:
         raw = self.new_identity_var.get().strip()
@@ -944,40 +980,6 @@ class GalleryApp:
         except ValueError:
             return None
 
-    def _create_identity(self) -> None:
-        """Valida e mostra a identidade na lista, sem gravar recortes."""
-        raw = self.new_identity_var.get().strip()
-        from src.gallery_builder import normalize_identity
-
-        try:
-            identity = normalize_identity(raw)
-        except ValueError as error:
-            self._log(f"Identidade inválida: {error}")
-            messagebox.showwarning("Identidade inválida", str(error))
-            return
-        existing = self.job.identities()
-        from src.gallery_builder import identity_key
-
-        if any(name != identity and identity_key(name) == identity_key(identity) for name in existing):
-            messagebox.showwarning(
-                "Identidade inválida",
-                f"Já existe a identidade '{identity}'. Selecione-a na lista para não dividir a pessoa.",
-            )
-            return
-        # A identidade aparece imediatamente nas opções, sem criar pasta nem crop.
-        self.pending_identities.add(identity)
-        self._clear_new_identity_field()
-        self._log(f"Identidade criada nas opções: {identity} (aguardando confirmação de fotos)")
-        self._refresh_identities()
-        self._focus_photo()
-        for i in range(self.identity_list.size()):
-            if self.identity_list.get(i) == identity:
-                self.identity_list.selection_clear(0, "end")
-                self.identity_list.selection_set(i)
-                self.identity_list.see(i)
-                break
-        self._refresh_counters()
-
     def _chosen_identity(self) -> str | None:
         typed = self._typed_identity()
         if typed:
@@ -987,26 +989,328 @@ class GalleryApp:
             return self.identity_list.get(selection[0])
         return None
 
-    def _refresh_counters(self) -> None:
-        stats = self.job.stats()
-        total = int(stats.get("total", 0))
-        processed = int(stats.get("processed", 0))
-        pending = int(self.job.pending_review_count()) if hasattr(self.job, "pending_review_count") else 0
-        reviewed = max(0, total - pending)
-        pct = 100.0 if total > 0 and processed >= total and pending == 0 else min(99.0, 100.0 * reviewed / max(1, total))
+    def _selected_identity_value(self) -> str | None:
+        selection = self.identity_list.curselection()
+        return self.identity_list.get(selection[0]) if selection else None
+
+    def _identity_active_records(self, identity: str) -> list[dict[str, Any]]:
+        from src.gallery_builder import identity_key
+
+        key = identity_key(identity)
+        return [
+            record for record in self.job.list_assignments(include_unassigned=False)
+            if identity_key(str(record.get("identity", ""))) == key
+        ]
+
+    def _identity_badges(self, identity: str) -> list[tuple[str, str, int, int]]:
+        """Badges ``#N`` (atribuído/gravado) e ``+N`` (associado/pendente) da foto atual."""
+        if self.current_path is None:
+            return []
+        from src.gallery_builder import identity_key
+
+        key = self.job._relative_key(self.current_path)
+        identity_norm = identity_key(identity)
+        badges: dict[tuple[int, str], tuple[str, str, int, int]] = {}
+        for record in self.job.list_assignments(include_unassigned=False):
+            if identity_key(str(record.get("identity", ""))) != identity_norm:
+                continue
+            if str(record.get("source_path", "")) != key:
+                continue
+            face_index = int(record.get("face_index", -1))
+            if not (0 <= face_index < len(self.current_faces)):
+                continue
+            rank = self.rank_by_index.get(face_index, face_index + 1)
+            badges[(rank, "agg")] = (f"#{rank}", "agg", face_index, int(record["index"]))
+        for face_index in sorted(self.staged.get(identity, set())):
+            if not (0 <= face_index < len(self.current_faces)):
+                continue
+            if any(b[2] == face_index and b[1] == "agg" for b in badges.values()):
+                continue
+            rank = self.rank_by_index.get(face_index, face_index + 1)
+            badges[(rank, "staged")] = (f"+{rank}", "staged", face_index, -1)
+        return [badges[k] for k in sorted(badges)]
+
+    def _refresh_identities(self) -> None:
+        identities = self._identity_options()
+        query = self.search_var.get().strip()
+        if query == SEARCH_PLACEHOLDER:
+            query = ""
+        query_norm = query.casefold().replace("_", " ").strip()
+        if query_norm:
+            qtokens = [t for t in query_norm.split() if t]
+            filtered = [i for i in identities if all(t in i.casefold().replace("_", " ") for t in qtokens)]
+            identities_to_show = filtered or identities
+        else:
+            identities_to_show = identities
+
+        keep = self._last_identity or self._chosen_identity()
+        self._identity_display = identities_to_show
+        self._last_identity = keep if keep in identities_to_show else (identities_to_show[0] if identities_to_show else None)
+        self.identity_list.render(
+            [(identity, self._identity_badges(identity)) for identity in identities_to_show],
+            selected=self._last_identity,
+        )
+
+    def _create_identity(self) -> None:
+        """Valida e mostra a identidade na lista, sem gravar recortes."""
+        raw = self.new_identity_var.get().strip()
+        from src.gallery_builder import identity_key, normalize_identity
+
+        try:
+            identity = normalize_identity(raw)
+        except ValueError as error:
+            self._log(f"Identidade inválida: {error}")
+            messagebox.showwarning("Identidade inválida", str(error))
+            return
+        existing = self.job.identities()
+        if any(name != identity and identity_key(name) == identity_key(identity) for name in existing):
+            messagebox.showwarning(
+                "Identidade inválida",
+                f"Já existe a identidade '{identity}'. Selecione-a na lista para não dividir a pessoa.",
+            )
+            return
+        self.pending_identities.add(identity)
+        self._clear_new_identity_field()
+        self._last_identity = identity
+        self._log(f"Identidade criada nas opções: {identity} (aguardando confirmação de fotos)")
+        self._select_identity(identity)
+        self._focus_photo()
+        self._refresh_counters()
+
+    def _on_identity_selected(self, _event: Any = None) -> None:
+        self._last_identity = self._selected_identity_value()
+
+    def _on_identity_name_click(self, identity: str) -> None:
+        previous = getattr(self, "_last_identity", None)
+        self.root.after_idle(self._clear_new_identity_field)
+        if self._crop_user_selected and self.selected_indices and identity != previous:
+            for face_index in sorted(self.selected_indices):
+                self._stage_crop(identity, face_index, quiet=True)
+            self._log(f"Crop(s) {sorted(self.selected_indices)} associado(s) a {identity} (pendente)")
+            self._crop_user_selected = False
+        self._last_identity = identity
+        self._focus_photo()
+        self._refresh_identities()
+
+    def _on_rank_key(self, rank: int) -> None:
+        """1..9: escolhe/associa o crop ``#N`` à identidade selecionada (sem trocar de um por outro)."""
+        ordered = self._ordered_face_indices()
+        if rank >= len(ordered):
+            return
+        face_index = ordered[rank]
+        identity = self._chosen_identity()
+        if identity:
+            self._stage_crop(identity, face_index)
+        else:
+            self.selected_indices = {face_index}
+            self._crop_user_selected = True
+            self._show_current()
+
+    def _stage_crop(self, identity: str, face_index: int, *, quiet: bool = False) -> None:
+        """Associa (sem gravar) um crop da imagem atual a uma identidade."""
+        from src.gallery_builder import normalize_identity
+
+        if not (0 <= face_index < len(self.current_faces)):
+            return
+        try:
+            identity = normalize_identity(identity)
+        except ValueError:
+            return
+        self.pending_identities.add(identity)
+        self.staged.setdefault(identity, set()).add(face_index)
+        self.selected_indices = {face_index}
+        if not quiet:
+            rank = self.rank_by_index.get(face_index, face_index + 1)
+            self._log(f"Associado (pendente): #{rank} -> {identity} (confirmar com Enter)")
+        self._focus_photo()
+        self._refresh_identities()
+        self._show_current()
+        self._refresh_counters()
+
+    def _on_crop_click(self, face_index: int) -> None:
+        """Clique num crop: associa à identidade já selecionada (ou guarda para a próxima)."""
+        if not (0 <= face_index < len(self.current_faces)):
+            return
+        if face_index in self.ignored_face_indices:
+            self._log("Crop ignorado; não é possível associá-lo.")
+            return
+        self._crop_user_selected = True
+        identity = self._chosen_identity()
+        if identity:
+            self._stage_crop(identity, face_index)
+        else:
+            self.selected_indices = {face_index}
+            self._show_current()
+
+    def _remove_crop_from_identity(
+        self, identity: str, face_index: int, record_index: int = -1, *, quiet: bool = False,
+    ) -> bool:
+        """Remove um crop associado (pendente) ou atribuído (gravado) da identidade."""
+        from src.gallery_builder import identity_key
+
+        removed = False
+        staged_set = self.staged.get(identity)
+        if staged_set is not None and face_index in staged_set:
+            staged_set.discard(face_index)
+            removed = True
+            if not staged_set:
+                self.staged.pop(identity, None)
+            if not quiet:
+                rank = self.rank_by_index.get(face_index, face_index + 1)
+                self._log(f"Associação pendente removida: +{rank} de {identity}")
+        if not removed and record_index >= 0:
+            records = self.job.list_assignments(include_unassigned=False)
+            match = next(
+                (item for item in records
+                 if int(item["index"]) == record_index
+                 and identity_key(str(item.get("identity", ""))) == identity_key(identity)),
+                None,
+            )
+            if match is None:
+                match = next(
+                    (item for item in records
+                     if str(item.get("source_path", "")) == (self.job._relative_key(self.current_path) if self.current_path else "")
+                     and int(item.get("face_index", -1)) == face_index
+                     and identity_key(str(item.get("identity", ""))) == identity_key(identity)),
+                    None,
+                )
+            if match is not None:
+                try:
+                    self.job.unassign(int(match["index"]), delete_crop=False)
+                except (ValueError, OSError) as error:
+                    self._log(f"Falha ao remover crop atribuído: {error}")
+                    return False
+                self.assigned_face_indices.discard(face_index)
+                self._sync_queue(add_paths=[self._source_path_for_record(match)])
+                removed = True
+                if not quiet:
+                    rank = self.rank_by_index.get(face_index, face_index + 1)
+                    self._log(f"Crop atribuído removido: #{rank} de {identity}; imagem devolvida à revisão")
+        if removed:
+            self._refresh_identities()
+            self._refresh_assignments()
+            self._refresh_counters()
+            self._show_current()
+        return removed
+
+    def _on_badge_click(self, identity: str, kind: str, face_index: int, record_index: int) -> None:
+        """Clicar no badge ``#N``/``+N`` remove o crop daquela identidade."""
+        self._remove_crop_from_identity(identity, face_index, record_index)
+
+    def _delete_selected_crop(self):
+        identity = self._chosen_identity()
+        if not identity:
+            self._log("Selecione uma identidade antes de usar Del.")
+            return
+        pending = self.staged.get(identity)
+        if pending:
+            for face in list(pending & self.selected_indices) or [max(pending)]:
+                self._remove_crop_from_identity(identity, face)
+        elif self._identity_active_records(identity):
+            total = len(self._identity_active_records(identity))
+            if messagebox.askyesno("Apagar atribuídos",
+                                   f"Tem certeza que deseja apagar TODOS os {total} atribuídos de '{identity}'?"):
+                self._remove_all_crops_from_identity(identity)
+        elif messagebox.askyesno("Excluir identidade", f"'{identity}' não tem crops. Excluir a identidade?"):
+            self._remove_identity(identity)
+
+    def _remove_all_crops_from_identity(self, identity: str, *, assigned: bool = True) -> None:
+        """Remove todos os crops pendentes e (se pedido) atribuídos da identidade."""
+        self.staged.pop(identity, None)
+        if assigned:
+            for record in self._identity_active_records(identity):
+                try:
+                    self.job.unassign(int(record["index"]), delete_crop=False)
+                    self._sync_queue(add_paths=[self._source_path_for_record(record)])
+                except (ValueError, OSError) as error:
+                    self._log(f"Falha ao desagregar {identity}: {error}")
+        self._log(f"Removidos todos os crops {'associados e atribuídos' if assigned else 'associados'} de {identity}")
+        self._refresh_identities()
+        self._refresh_assignments()
+        self._refresh_counters()
+        self._show_current()
+
+    def _remove_identity(self, identity: str) -> None:
+        try:
+            self.job.remove_identity(identity)
+        except ValueError as error:
+            self._log(f"Não foi possível excluir identidade: {error}")
+            messagebox.showwarning("Excluir identidade", str(error))
+            return
+        self.pending_identities.discard(identity)
+        self.staged.pop(identity, None)
+        self._log(f"Identidade excluída: {identity}")
+        self._refresh_identities()
+        self._refresh_assignments()
+        self._refresh_counters()
+
+    def _identity_context_menu(self, identity: str, event: Any) -> None:
+        """Menu de botão direito na identidade com ações conforme os crops existentes."""
+        self._select_identity(identity)
+        staged_set = self.staged.get(identity, set())
+        agg_records = self._identity_active_records(identity)
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=FIELD, fg=INK,
+            activebackground=ACCENT, activeforeground="#ffffff",
+        )
+        menu.add_command(
+            label="Remover todos associados",
+            state="normal" if staged_set else "disabled",
+            command=lambda: self._remove_all_crops_from_identity(identity, assigned=False),
+        )
+        menu.add_command(
+            label="Remover todos crops associados e atribuídos",
+            state="normal" if (staged_set or agg_records) else "disabled",
+            command=lambda: self._remove_all_crops_from_identity(identity, assigned=True),
+        )
+        menu.add_command(
+            label="Remover identidade",
+            state="normal" if not (staged_set or agg_records) else "disabled",
+            command=lambda: self._remove_identity(identity),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _select_identity(self, identity: str) -> None:
+        self.root.after_idle(self._clear_new_identity_field)
+        names = self._identity_display
+        if identity in names:
+            idx = names.index(identity)
+            self.identity_list.selection_clear(0, "end")
+            self.identity_list.selection_set(idx)
+            self.identity_list.see(idx)
+        self._last_identity = identity
+        self._refresh_identities()
+
+    def _refresh_counters(self):
+        _files, lists = self._lists()
+        active = "editing" if self.edit_mode else self.list_mode
+        titles = {"processed": "Processadas", "with_face": "Com rosto", "editing": "Editando",
+                  "no_face": "Sem rosto", "errors": "Erros", "assigned": "Atribuídas"}
+        for key, title in titles.items():
+            self.counter_vars[key].set(f"{title}: {len(lists[key])}")
+            self.tabs[key].configure(
+                background=ACCENT if key == active else BG,
+                foreground="#ffffff" if key == active else MUTED,
+                font=("Segoe UI", 9, "bold" if key == active else "normal"))
+        if self.edit_mode:
+            done, total, label = len(self.edit_done), self.edit_total, "Resolvidos"
+        else:
+            done, total, label = len(lists["assigned"]), len(_files), "Atribuídas"
+        pct = 100 * done / total if total else 0
         self.progress["value"] = pct
-        self.progress_title.set(f"Imagem {min(processed + 1, total) if total else 0} de {total}")
+        self.progress_title.set(f"{label}: {done} de {total}  |  Lista: {titles[active]}")
         self.progress_pct.set(f"{int(pct)}% concluído")
-        for key, label in (("processed", "Processadas"), ("with_face", "Com rosto"), ("no_face", "Sem rosto"), ("errors", "Erros"), ("assigned", "Atribuídas")):
-            self.counter_vars[key].set(f"{label}: {stats.get(key, 0)}")
-        done = total > 0 and processed >= total and pending == 0
-        self.status_var.set("EDITANDO" if self.edit_mode else ("Concluído" if done else "Processando"))
-        if done and not self._finalized and not self.finish_btn.winfo_ismapped():
+        finished = bool(_files) and len(lists["processed"]) == len(_files) and not self.job.pending_review_count()
+        self.status_var.set("EDITANDO" if self.edit_mode else "Concluído" if finished else "Processando")
+        if finished and not self.edit_mode and not self._finalized:
             self.finish_btn.pack(side="right", padx=(0, 8))
-        elif (not done or self._finalized) and self.finish_btn.winfo_ismapped():
+        else:
             self.finish_btn.pack_forget()
 
-    # ----------------------------------------------------- Grafo de agregados
+    # ----------------------------------------------------- Grafo de atribuídos
 
     def _refresh_assignments(self) -> None:
         items = self.job.list_assignments(include_unassigned=False) if hasattr(self.job, "list_assignments") else []
@@ -1028,7 +1332,7 @@ class GalleryApp:
         self.assigned_count.configure(text=str(len(items)))
         self._render_graph(groups)
 
-    def _render_graph(self, groups: dict[str, list[dict[str, Any]]]) -> None:
+    def _render_graph_full(self, groups: dict[str, list[dict[str, Any]]]) -> None:
         for widget in self.graph_frame.winfo_children():
             widget.destroy()
         self.agg_child_vars.clear()
@@ -1046,19 +1350,18 @@ class GalleryApp:
                     "Escolha a identidade e pressione Enter para salvar, ou Cancelar edição."
                 )
             )
-            self.edit_banner.pack(fill="x", padx=16, pady=(6, 0))
+            self.edit_banner.pack(fill="x", padx=16, pady=(5, 0))
             self.assign_btn.configure(text="Salvar edição (Enter)")
-            self.ignore_btn.configure(state="disabled")
             self.cancel_edit_btn.pack(side="right")
             self.edit_assigned_btn.configure(text="Editar selecionados", state="disabled")
         else:
             self.assign_btn.configure(text="Confirmar identidade (Enter)")
-            self.ignore_btn.configure(state="normal")
             self.cancel_edit_btn.pack_forget()
             self.edit_assigned_btn.configure(text="Editar selecionados", state="normal")
+        self.ignore_btn.configure(state="normal")
 
         if not groups:
-            tk.Label(self.graph_frame, text="Nenhum agregado para mostrar.", bg=FIELD, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w", padx=8, pady=8)
+            tk.Label(self.graph_frame, text="Nenhum atribuído para mostrar.", bg=FIELD, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w", padx=8, pady=6)
             self._update_select_all_label()
             return
 
@@ -1066,14 +1369,12 @@ class GalleryApp:
             children = groups[identity]
             expanded = self.agg_expanded.get(identity, True)
             indices = [int(item["index"]) for item in children]
-            # Mesmo colapsado ou filtrado pela busca, os filhos pertencem ao grupo
-            # e são incluídos na seleção do pai / "Selecionar todos".
             self.agg_visible_children[identity] = indices
             group_var = tk.IntVar(value=0)
             self.agg_group_vars[identity] = group_var
 
             row = tk.Frame(self.graph_frame, bg=FIELD)
-            row.pack(fill="x", padx=4, pady=(4, 0))
+            row.pack(fill="x", padx=4, pady=(3, 0))
             toggle = tk.Label(row, text="▾" if expanded else "▸", bg=FIELD, fg=MUTED, font=("Segoe UI", 8), cursor="hand2", width=2)
             toggle.pack(side="left")
             toggle.bind("<Button-1>", lambda _e, ident=identity: self._toggle_graph_group(ident))
@@ -1084,11 +1385,17 @@ class GalleryApp:
             )
             cb.pack(side="left", padx=(0, 4))
             tag = "  [EM EDIÇÃO]" if self.edit_mode and identity in self.edit_identities else ""
-            name_label = tk.Label(row, text=f"{identity} ({len(children)}){tag}", bg=FIELD,
-                                  fg=SELECTED if tag else INK, font=("Segoe UI", 9, "bold"),
-                                  anchor="w", cursor="hand2")
+            staged_badges = "  " + " ".join(
+                f"+{self.rank_by_index.get(i, i + 1)}" for i in sorted(self.staged.get(identity, set()))
+            ) if self.staged.get(identity) else ""
+            name_label = tk.Label(
+                row, text=f"{identity} ({len(children)}){staged_badges}{tag}", bg=FIELD,
+                fg=SELECTED if tag or staged_badges else INK, font=("Segoe UI", 9, "bold"),
+                anchor="w", cursor="hand2",
+            )
             name_label.pack(side="left", fill="x", expand=True)
             name_label.bind("<Button-1>", lambda _e, ident=identity: self._toggle_graph_group_selection(ident))
+            name_label.bind("<Button-3>", lambda e, ident=identity: self._identity_context_menu(ident, e))
 
             if expanded:
                 for pos, item in enumerate(children):
@@ -1124,15 +1431,17 @@ class GalleryApp:
         selected = sum(1 for idx in indices if idx in self.agg_selected)
         var.set(1 if selected == len(indices) else (0 if selected == 0 else 2))
 
-    def _sync_all_graph_vars(self) -> None:
-        for idx, var in self.agg_child_vars.items():
-            var.set(1 if idx in self.agg_selected else 0)
+    def _sync_all_graph_vars(self):
+        for index, var in self.agg_child_vars.items():
+            var.set(1 if index in self.agg_selected else 0)
         for identity in self.agg_group_vars:
             self._sync_group_var(identity)
         self._update_select_all_label()
+        self._sync_queue()
+        self._update_action_button()
+        self._refresh_counters()
 
     def _on_agg_child_toggle(self) -> None:
-        """Sincroniza ``agg_selected`` a partir das checkboxes visíveis."""
         for idx, var in self.agg_child_vars.items():
             if var.get() == 1:
                 self.agg_selected.add(idx)
@@ -1145,7 +1454,6 @@ class GalleryApp:
         self._set_graph_group(identity, state != 0)
 
     def _toggle_graph_group_selection(self, identity: str) -> None:
-        """Um clique no nome do pai seleciona (ou limpa) todos os seus filhos."""
         indices = self.agg_visible_children.get(identity, [])
         selected = all(idx in self.agg_selected for idx in indices) if indices else False
         self._set_graph_group(identity, not selected)
@@ -1170,7 +1478,6 @@ class GalleryApp:
         self.select_all_btn.configure(text="Limpar seleção" if all_selected else "Selecionar todos")
 
     def _select_all_agg(self) -> None:
-        """Seleciona/limpa todos os itens do grafo filtrado, inclusive pais colapsados."""
         visible = self._visible_child_indices()
         select = not all(idx in self.agg_selected for idx in visible)
         for idx in visible:
@@ -1189,6 +1496,8 @@ class GalleryApp:
     def _worker_loop(self) -> None:
         try:
             while not self.stop_event.is_set():
+                files = self.job.sync_input_files()
+                self.events.put(("sync", files))
                 found_any = False
                 for path in self.job.iter_new_images():
                     if self.stop_event.is_set():
@@ -1224,9 +1533,14 @@ class GalleryApp:
                 kind, payload = self.events.get_nowait()
                 if kind == "processing":
                     self._done_announced = False
-                    self._log(f"Carregando {payload.name}")
+                    self._log(f"Carregando {Path(payload).name}")
                 elif kind == "log":
                     self._log(str(payload))
+                elif kind == "sync":
+                    self._sync_queue()
+                    self._refresh_identities()
+                    self._refresh_assignments()
+                    self._refresh_counters()
                 elif kind == "detected":
                     path, faces, error = payload
                     self._on_detection(path, faces, error)
@@ -1249,27 +1563,30 @@ class GalleryApp:
         if not self.stop_event.is_set():
             self.root.after(POLL_MS, self._drain_events)
 
-    def _on_detection(self, path: Path, faces: list[DetectedFace], error: str | None) -> None:
-        if error:
-            self._log(f"Erro em {path.name}: {error}")
-        elif not faces:
-            self._log(f"Sem rosto: {path.name}")
-        else:
-            self._log(f"YuNet: {len(faces)} rosto(s) detectado(s) em {path.name}")
-            self._log("Alinhamento facial concluído")
+    def _sync_queue(self, add_paths=()):
+        files, lists = self._lists()
+        for path in [p for p in self.faces_by_path if p not in files]:
+            self.faces_by_path.pop(path)
+        new = lists["editing" if self.edit_mode else self.list_mode]
+        old_path = self.current_path
+        self.queue_items = new
+        if old_path in new:
+            self.current_index = new.index(old_path)
+            self.nav_label.configure(text=f"{self.current_index + 1} / {len(new)}")
+            return
+        self.current_index = max(0, min(self.current_index, len(new) - 1)) if new else -1
+        self.current_path = None
+        if old_path is not None or new:
+            self.staged.clear()
+            self._show_current()
+
+    def _on_detection(self, path, faces, error):
         self.faces_by_path[path] = faces
-        if path not in self.queue_items:
-            self.queue_items.append(path)
-        if self.current_index == -1:
-            self.current_index = 0
+        self._log(f"Erro em {path.name}: {error}" if error else f"{path.name}: {len(faces)} rosto(s)")
+        self._sync_queue()
+        if path == self.current_path:
             self._show_current()
-        elif not self.edit_mode and self._current_is_reviewed() and self.current_index == len(self.queue_items) - 2:
-            self.current_index = len(self.queue_items) - 1
-            self._show_current()
-        else:
-            self._refresh_counters()
         self._refresh_counters()
-        self._render_stack()
 
     def _current_manifest_entry(self) -> dict[str, Any]:
         if self.current_path is None:
@@ -1312,6 +1629,7 @@ class GalleryApp:
             self.current_image = None
             self.current_faces = []
             self.selected_indices.clear()
+            self.staged.clear()
             self.confidence_order = []
             self.rank_by_index = {}
             self.assigned_face_indices.clear()
@@ -1319,7 +1637,17 @@ class GalleryApp:
             return False
         path = self.queue_items[self.current_index]
         if self.current_path == path:
+            self.current_faces = list(self.faces_by_path.get(path, []))
+            if not self.selected_indices:
+                self._sync_resolved_face_indices()
+                available = self._pending_valid_indices(self._ordered_face_indices())
+                if available:
+                    self.selected_indices = {available[0]}
             return self.current_image is not None
+        if self.staged:
+            self._log("Associações pendentes descartadas ao trocar de imagem")
+        self.staged.clear()
+        self._crop_user_selected = False
         try:
             image = load_image(path)
         except (ImageLoadError, OSError) as error:
@@ -1335,7 +1663,21 @@ class GalleryApp:
             return False
         self.current_path = path
         self.current_image = image
-        self.current_faces = list(self.faces_by_path.get(path, []))
+        faces = self.faces_by_path.get(path)
+        if faces is None:
+            # Sessão retomada: reconstrói os rostos da imagem já detectada no manifesto.
+            key = self.job._relative_key(path)
+            entry = self.job._manifest.get("status", {}).get(key, {})
+            if isinstance(entry, dict) and int(entry.get("n_faces", 0)) > 0:
+                try:
+                    faces = self.job.detect_image(path)
+                except (ImageLoadError, ValueError, cv2.error, OSError) as error:
+                    self._log(f"Não foi possível recuperar detecções de {path.name}: {error}")
+                    faces = []
+            else:
+                faces = []
+            self.faces_by_path[path] = faces
+        self.current_faces = list(faces)
         self.selected_indices.clear()
         self.confidence_order = sorted(
             range(len(self.current_faces)), key=lambda i: self.current_faces[i].det_score, reverse=True
@@ -1350,8 +1692,8 @@ class GalleryApp:
             self.selected_indices.add(available[0])
         return True
 
-    def _show_current(self) -> None:
-        self.stack_expanded = False
+    def _show_current_full(self) -> None:
+        self.stack_expanded = True  # Photo Stack sempre visível
         if not self._load_current():
             self.canvas.delete("all")
             self.canvas.create_text(
@@ -1365,6 +1707,7 @@ class GalleryApp:
             self.photo_name.configure(text="")
             self.nav_label.configure(text="0 / 0")
             self.assign_btn.configure(state="disabled")
+            self._refresh_identities()
             self._render_stack()
             self._render_preview()
             self._update_framing_hint()
@@ -1387,7 +1730,10 @@ class GalleryApp:
         n_faces = len(self.current_faces)
         self.face_count_badge.configure(text=f"{n_faces} rosto" if n_faces == 1 else f"{n_faces} rostos")
         self.nav_label.configure(text=f"{self.current_index + 1} / {len(self.queue_items)}")
-        self.assign_btn.configure(state="normal" if self.selected_indices or self.edit_mode else "disabled")
+        self.assign_btn.configure(
+            state="normal" if (self.selected_indices or self.staged or self.edit_mode) else "disabled"
+        )
+        self._refresh_identities()
         self._render_stack()
         self._render_preview()
         self._update_framing_hint()
@@ -1443,13 +1789,14 @@ class GalleryApp:
             p1 = (int(round(rx1 * scale + ox)), int(round(ry1 * scale + oy)))
             p2 = (int(round(rx2 * scale + ox)), int(round(ry2 * scale + oy)))
             rects[index] = (p1[0], p1[1], p2[0], p2[1])
+            staged_here = any(index in indices for indices in self.staged.values())
             if index in self.ignored_face_indices:
                 color = (110, 110, 110)
                 label = "ignorado"
             elif index in self.assigned_face_indices:
                 color = (90, 200, 120)
-                label = "atribuído"
-            elif index in self.selected_indices:
+                label = f"#{self.rank_by_index.get(index, index + 1)} atribuído"
+            elif index in self.selected_indices or staged_here:
                 color = BGR_SELECTED
                 label = f"#{self.rank_by_index.get(index, index + 1)} ({face.det_score:.2f})"
             elif self.edit_mode and index in self.edit_record_face.values():
@@ -1480,6 +1827,7 @@ class GalleryApp:
         canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
         canvas.bind("<MouseWheel>", lambda e: self._on_canvas_wheel(e, canvas))
         canvas.bind("<Button-3>", lambda e: self._on_canvas_right_click(e, canvas))
+        canvas.bind("<Escape>", lambda _e: self._key_escape(_e))
 
     def _on_canvas_click(self, event: Any, canvas: tk.Canvas) -> None:
         canvas.focus_set()
@@ -1491,7 +1839,7 @@ class GalleryApp:
             return
         index = self._hit_face(canvas, event.x, event.y)
         if index is not None:
-            self._toggle_face(index)
+            self._on_crop_click(index)
 
     def _on_canvas_double_click(self, event: Any, canvas: tk.Canvas) -> None:
         if self._hit_face(canvas, event.x, event.y) is None:
@@ -1512,7 +1860,7 @@ class GalleryApp:
 
     def _on_canvas_wheel(self, event: Any, canvas: tk.Canvas) -> str | None:
         if not self.frame_edit_mode:
-            return None  # deixa a rolagem da janela funcionar sobre a foto
+            return None
         step = 1.1 if event.delta > 0 else 1.0 / 1.1
         self._adjust_zoom(step, canvas)
         return "break"
@@ -1583,6 +1931,7 @@ class GalleryApp:
         self.fullscreen_window = top
         self.fullscreen_canvas = canvas
         top.after_idle(lambda: self._render_photo(canvas))
+        top.after_idle(canvas.focus_set)
         self._log("Visualização em tela cheia aberta")
 
     def _close_fullscreen(self) -> None:
@@ -1616,17 +1965,22 @@ class GalleryApp:
                 return None
         return self.face_photos[key]
 
-    def _add_tile(self, parent: tk.Frame, photo: tk.PhotoImage | None, text: str, selected: bool = False, command: Any = None) -> tk.Frame:
+    def _add_tile(
+        self, parent: tk.Frame, photo: tk.PhotoImage | None, text: str,
+        selected: bool = False, command: Any = None,
+    ) -> tk.Frame:
         bg = "#354657" if selected else FIELD
-        tile = tk.Frame(parent, bg=bg, highlightthickness=2 if selected else 1,
-                        highlightbackground=SELECTED if selected else FIELD_BORDER,
-                        cursor="hand2" if command else "", width=100, height=104)
+        tile = tk.Frame(
+            parent, bg=bg, highlightthickness=2 if selected else 1,
+            highlightbackground=SELECTED if selected else FIELD_BORDER,
+            cursor="hand2" if command else "", width=TILE_W, height=TILE_H,
+        )
         tile.pack_propagate(False)
         if photo is not None:
-            tk.Label(tile, image=photo, bg=bg).pack(pady=(4, 2))
+            tk.Label(tile, image=photo, bg=bg).pack(pady=(2, 1))
         else:
-            tk.Label(tile, text="+", bg=bg, fg=INK, font=("Segoe UI", 18)).pack(expand=True)
-        tk.Label(tile, text=text, bg=bg, fg=MUTED, font=("Segoe UI", 8)).pack(pady=(0, 4))
+            tk.Label(tile, text="+", bg=bg, fg=INK, font=("Segoe UI", 16)).pack(expand=True)
+        tk.Label(tile, text=text, bg=bg, fg=MUTED if not selected else INK, font=("Segoe UI", 8, "bold")).pack(pady=(0, 2))
         if command:
             tile.bind("<Button-1>", lambda _event: command())
             for child in tile.winfo_children():
@@ -1634,61 +1988,32 @@ class GalleryApp:
         return tile
 
     def _render_stack(self) -> None:
+        """Grade compacta sempre visível, com até STACK_PER_ROW tiles por linha."""
         for widget in self.stack_frame.winfo_children():
             widget.destroy()
-
-        if self.stack_expanded:
+        ordered = self._ordered_face_indices()
+        row: tk.Frame | None = None
+        for rank, index in enumerate(ordered, start=1):
+            if row is None or (rank - 1) % STACK_PER_ROW == 0:
+                row = tk.Frame(self.stack_frame, bg=CARD)
+                row.pack(anchor="w", pady=(2, 2))
+            face = self.current_faces[index]
+            photo = self._face_thumb(face)
+            marks = ""
+            if index in self.assigned_face_indices:
+                marks += "✓"
+            if index in self.ignored_face_indices:
+                marks += "⊘"
+            if any(index in indices for indices in self.staged.values()):
+                marks += "+"
+            label = f"#{rank} {marks}".strip()
+            self._add_tile(
+                row, photo, label, selected=index in self.selected_indices,
+                command=lambda i=index: self._on_crop_click(i),
+            ).pack(side="left", padx=(0, 5))
+        if row is None or len(ordered) % STACK_PER_ROW == 0:
             row = tk.Frame(self.stack_frame, bg=CARD)
-            row.pack(anchor="w", pady=6)
-            for rank, index in enumerate(self._ordered_face_indices(), start=1):
-                face = self.current_faces[index]
-                photo = self._face_thumb(face)
-                mark = " ✓" if index in self.assigned_face_indices else (" ⊘" if index in self.ignored_face_indices else "")
-                label = f"#{rank} ({face.det_score:.2f}){mark}"
-                self._add_tile(row, photo, label, selected=index in self.selected_indices,
-                               command=lambda i=index: self._toggle_face(i)).pack(side="left", padx=(0, 8))
-            self._add_tile(row, None, "+", command=self._add_more_clicked).pack(side="left")
-            return
-
-        selected = [i for i in sorted(self.selected_indices) if i < len(self.current_faces)]
-        holder = tk.Frame(self.stack_frame, bg=CARD)
-        holder.pack(anchor="w", pady=4)
-        for slot, index in enumerate(selected[:STACK_SLOTS]):
-            photo = self._face_thumb(self.current_faces[index])
-            if photo is None:
-                continue
-            tile = tk.Frame(holder, bg=CARD, highlightthickness=1, highlightbackground=SELECTED)
-            tk.Label(tile, image=photo, bg=CARD).pack(padx=2, pady=2)
-            tile.place(x=slot * 22, y=(slot % 2) * 4)
-            tile.bind("<Button-1>", lambda _event, i=index: self._toggle_face(i))
-        offset = len(selected[:STACK_SLOTS]) * 22 + 8
-        self._add_tile(holder, None, "+", command=self._add_more_clicked).place(x=offset, y=0)
-        if len(selected) > STACK_SLOTS:
-            tk.Label(holder, text=f"+{len(selected) - STACK_SLOTS}", bg=SELECTED, fg=INK,
-                     font=("Segoe UI", 8, "bold")).place(x=offset + 100, y=0)
-        if not selected:
-            tk.Label(holder, text="Selecione rostos (clique ou 1-9; Shift+soma). Passe o mouse para abrir a grade.",
-                     bg=CARD, fg=MUTED, font=("Segoe UI", 9)).place(x=0, y=40)
-
-    def _expand_stack(self, _event: Any = None) -> None:
-        if not self.stack_expanded:
-            self.stack_expanded = True
-            self._render_stack()
-
-    def _collapse_stack(self, _event: Any = None) -> None:
-        if self.stack_expanded:
-            self.stack_expanded = False
-            self._render_stack()
-
-    def _toggle_face(self, index: int) -> None:
-        if not (0 <= index < len(self.current_faces)):
-            return
-        if index in self.selected_indices:
-            self.selected_indices.remove(index)
-        else:
-            self.selected_indices.add(index)
-        self._focus_photo()
-        self._show_current()
+            row.pack(anchor="w", pady=(2, 2))
 
     def _render_preview(self) -> None:
         """Mostra o recorte alinhado, bbox e det_score antes da confirmação."""
@@ -1696,32 +2021,30 @@ class GalleryApp:
             widget.destroy()
         selected = [i for i in sorted(self.selected_indices) if i < len(self.current_faces)]
         if not selected or not self.current_faces:
-            self.preview_info.configure(text="Selecione um rosto para ver o recorte antes de confirmar.")
+            self.preview_info.configure(text="Selecione um crop para ver o recorte antes de confirmar.")
             return
         last = selected[-1]
         face = self.current_faces[last]
         try:
             self.preview_photo = _bgr_to_photoimage(face.aligned, (112, 112))
-            tk.Label(self.preview_box, image=self.preview_photo, bg=CARD).pack(side="left", padx=(0, 10))
+            tk.Label(self.preview_box, image=self.preview_photo, bg=CARD).pack(side="left", padx=(0, 8))
         except ValueError as error:
             self._log(f"Preview indisponível: {error}")
         x1, y1, x2, y2 = face.bbox
         rank = self.rank_by_index.get(last, last + 1)
+        owners = [ident for ident, indices in self.staged.items() if last in indices]
+        status = "pendente: " + ", ".join(sorted(owners)) if owners else (
+            "atribuído" if last in self.assigned_face_indices else (
+                "ignorado" if last in self.ignored_face_indices else "não associado"
+            )
+        )
         self.preview_info.configure(
             text=(
                 f"#{rank} de {len(self.current_faces)} por confiança | "
-                f"det_score={face.det_score:.3f} | bbox=({x1:.0f}, {y1:.0f}, {x2:.0f}, {y2:.0f}) | 112x112 | "
-                f"{len(selected)} selecionado(s); confirmar com Enter"
+                f"det_score={face.det_score:.3f} | bbox=({x1:.0f}, {y1:.0f}, {x2:.0f}, {y2:.0f}) | "
+                f"112x112 | {status}"
             )
         )
-
-    def _add_more_clicked(self) -> None:
-        self.stack_expanded = True
-        self._render_stack()
-        if self.current_faces:
-            self._log("Grade aberta: clique nos rostos para selecionar.")
-        else:
-            self._next_photo()
 
     # ------------------------------------------------------ Ações de galeria
 
@@ -1729,42 +2052,67 @@ class GalleryApp:
         self.new_identity_var.set(NEW_IDENTITY_PLACEHOLDER)
         self.new_identity_entry.delete(0, "end")
 
-    def _on_identity_click(self, _event: Any = None) -> None:
-        # Clicar numa identidade da lista usa ela, limpando texto pendente no campo.
-        self.root.after_idle(self._clear_new_identity_field)
-
-    def _on_identity_selected(self, _event: Any = None) -> None:
-        pass
+    def _confirm(self):
+        if self.edit_mode:
+            self._save_edit()
+        elif self._toggles_selection():
+            ids = self._current_record_ids()
+            if ids <= self.agg_selected:
+                self.agg_selected -= ids
+            else:
+                self.agg_selected |= ids
+            self._sync_all_graph_vars()
+            self._refresh_assignments()
+        else:
+            self._assign_selected()
 
     def _assign_selected(self) -> None:
-        if not self.selected_indices or self.current_path is None:
-            if self.current_path is not None and not self.selected_indices and self.current_faces:
-                self._log("Selecione ao menos um rosto (clique ou tecla 1-9).")
+        """Grava as associações pendentes (staged) após confirmação humana explícita."""
+        if self.current_path is None:
             return
-        try:
+        plan: list[tuple[str, list[int]]] = []
+        for identity, indices in self.staged.items():
+            valid = self._pending_valid_indices(indices)
+            if valid:
+                plan.append((identity, valid))
+        if not plan:
             identity = self._chosen_identity()
             if not identity:
+                if self.current_faces and not self.selected_indices:
+                    self._log("Selecione ao menos um rosto (clique ou tecla 1-9).")
                 messagebox.showinfo("Face Gallery Manager", "Escolha uma identidade existente ou crie uma nova.")
                 return
-            faces = [self.current_faces[i] for i in sorted(self.selected_indices)]
-            saved = self.job.assign_identity(identity, faces)
-        except ValueError as error:
-            self._log(f"Identidade inválida/bloqueada: {error}")
-            messagebox.showwarning("Identidade inválida", str(error))
-            return
-        except (OSError, cv2.error) as error:
-            self._log(f"Erro ao associar ou gravar recortes: {error}")
-            messagebox.showerror("Erro ao gravar", str(error))
+            valid = self._pending_valid_indices(self.selected_indices)
+            if valid:
+                plan.append((identity, valid))
+        if not plan:
             return
 
-        self.pending_identities.discard(identity)
-        self._log(f"{identity}: {len(saved)} recorte(s) gravado(s) de {len(faces)} selecionado(s)")
-        self.assigned_face_indices.update(self.selected_indices)
-        self.selected_indices.clear()
+        blocked: list[str] = []
+        confirmed = 0
+        for identity, indices in plan:
+            faces = [self.current_faces[i] for i in indices]
+            try:
+                saved = self.job.assign_identity(identity, faces)
+            except ValueError as error:
+                self._log(f"Identidade inválida/bloqueada: {error}")
+                blocked.append(str(error))
+                continue
+            except (OSError, cv2.error) as error:
+                self._log(f"Erro ao associar ou gravar recortes: {error}")
+                messagebox.showerror("Erro ao gravar", str(error))
+                continue
+            self.pending_identities.discard(identity)
+            self.assigned_face_indices.update(indices)
+            confirmed += len(saved)
+            self._log(f"{identity}: {len(saved)} recorte(s) gravado(s) de {len(faces)} selecionado(s)")
+        self.staged.clear()
+        self._crop_user_selected = False
+        if blocked:
+            messagebox.showwarning("Associação bloqueada", "\n".join(blocked))
         self._refresh_identities()
         self._refresh_assignments()
         self._refresh_counters()
-        self._render_preview()
         previous_path = self.current_path
         self._advance_after_action()
         if self.current_path == previous_path and not self._current_is_reviewed():
@@ -1777,48 +2125,56 @@ class GalleryApp:
                 self.selected_indices = {remaining[0]}
                 self._show_current()
 
-    def _ignore_current(self) -> None:
-        if self.current_path is None or self.edit_mode:
+    def _pending_valid_indices(self, indices: Iterable[int]) -> list[int]:
+        return sorted({
+            i for i in indices
+            if 0 <= i < len(self.current_faces)
+            and i not in self.assigned_face_indices
+            and i not in self.ignored_face_indices
+        })
+
+    def _ignore_current_full(self) -> None:
+        if self.current_path is None:
             return
-        # Ignora somente o(s) rosto(s) selecionado(s); se nada estiver marcado,
-        # usa o primeiro rosto ainda não resolvido — nunca a imagem inteira.
+        # Ignora somente o(s) rosto(s) selecionado(s); mantém a agregação como estava,
+        # inclusive no modo edição.
         candidates = [i for i in sorted(self.selected_indices) if 0 <= i < len(self.current_faces)]
+        candidates = self._pending_valid_indices(candidates)
         if not candidates:
-            remaining = [
-                i for i in self._ordered_face_indices()
-                if i not in self.assigned_face_indices and i not in self.ignored_face_indices
-            ]
+            remaining = self._pending_valid_indices(self._ordered_face_indices())
             candidates = remaining[:1]
         if not candidates:
             return
         faces = [self.current_faces[i] for i in candidates]
         self.job.ignore_faces(faces)
-        self._log(f"Ignorado(s) {len(faces)} rosto(s) de {self.current_path.name}")
+        self._log(f"Ignorado(s) {len(faces)} rosto(s) de {self.current_path.name} (agregação preservada)")
         self.ignored_face_indices.update(candidates)
         self.selected_indices.difference_update(candidates)
+        for indices in self.staged.values():
+            indices.difference_update(candidates)
+        self.staged = {ident: idxs for ident, idxs in self.staged.items() if idxs}
+        if self.edit_mode:
+            # No modo edição o ignorar não altera a agregação nem remove itens do lote:
+            # apenas marca o rosto como ignorado nesta imagem e mantém o fluxo de edição.
+            self._show_current()
+            self._refresh_identities()
+            self._refresh_assignments()
+            self._refresh_counters()
+            return
+        self._refresh_identities()
         self._refresh_counters()
         self._advance_after_action()
         if self.current_path is not None and not self._current_is_reviewed() and not self.selected_indices:
-            remaining = [
-                i for i in self._ordered_face_indices()
-                if i not in self.assigned_face_indices and i not in self.ignored_face_indices
-            ]
+            remaining = self._pending_valid_indices(self._ordered_face_indices())
             if remaining:
                 self.selected_indices = {remaining[0]}
                 self._show_current()
 
-    def _advance_after_action(self) -> None:
-        """Avança quando todos os rostos da imagem atual foram revisados."""
-        key = self.job._relative_key(self.current_path) if self.current_path is not None else None
-        status = self.job._manifest.setdefault("status", {}).get(key, {}) if key else {}
-        n_faces = int(status.get("n_faces", 0))
-        assigned = int(status.get("assigned", 0))
-        ignored = status.get("status") == "ignored"
-        resolved = assigned + len(self.ignored_face_indices)
-        if ignored or (n_faces > 0 and resolved >= n_faces) or not self.current_faces:
-            if self.current_index < len(self.queue_items) - 1:
-                self.current_index += 1
+    def _advance_after_action(self):
+        self._sync_resolved_face_indices()
+        self._sync_queue()
         self._show_current()
+        self._refresh_counters()
 
     # ------------------------------------------------------ Modo de edição
 
@@ -1839,13 +2195,17 @@ class GalleryApp:
                     return index
         return None
 
-    def _start_edit_mode(self) -> None:
+    def _edit_record_matches_current(self, record_index: int) -> bool:
+        record = next((item for item in self.edit_items if int(item["index"]) == record_index), None)
+        return record is not None and self._source_path_for_record(record) == self.current_path
+
+    def _start_edit_mode_full(self) -> None:
         """Carrega os itens marcados no grafo no mesmo fluxo das fotos pendentes."""
         if self.edit_mode:
             return
         indices = self._selected_assignment_indices()
         if not indices:
-            messagebox.showinfo("Editar agregados", "Marque um ou mais itens no grafo de agregados para editar.")
+            messagebox.showinfo("Editar atribuídos", "Marque um ou mais itens no grafo de atribuídos para editar.")
             return
         by_index = {int(item["index"]): item for item in self.assigned_records}
         items = [by_index[i] for i in indices if i in by_index]
@@ -1867,7 +2227,7 @@ class GalleryApp:
             face_idx = self._find_face_for_record(item, faces)
             if face_idx is None:
                 messagebox.showwarning(
-                    "Editar agregados",
+                    "Editar atribuídos",
                     f"Não foi possível localizar o rosto de {source.name} na imagem. "
                     "Desagregue e reagrague manualmente.",
                 )
@@ -1884,6 +2244,8 @@ class GalleryApp:
         self.queue_items = edit_queue
         self.current_index = 0
         self.current_path = None  # força recarregamento com a nova fila
+        self.staged.clear()
+        self._crop_user_selected = False
         self.frame_edit_mode = False
         self._refresh_identities()
         self._show_current()
@@ -1891,51 +2253,56 @@ class GalleryApp:
         self._refresh_counters()
         self._log(f"Modo edição aberto para {len(items)} item(ns): {', '.join(sorted(self.edit_identities))}")
 
-    def _save_edit(self) -> None:
-        if not self.edit_mode or not self.edit_items:
+    def _save_edit(self):
+        from src.gallery_builder import normalize_identity
+        here = [r for r in self.edit_items if self._source_path_for_record(r) == self.current_path]
+        plan = {}
+        for record in here:
+            face = self.edit_record_face.get(int(record["index"]))
+            if face is None:
+                continue
+            staged = next((name for name, faces in self.staged.items() if face in faces), None)
+            name = staged or self._chosen_identity() or str(record.get("identity", ""))
+            plan.setdefault(name, []).append((self._source_key(record), face))
+        for name, pairs in plan.items():
+            keys = {key for key, _face in pairs}
+            # os índices podem mudar após cada gravação: consulta de novo
+            ids = [int(r["index"]) for r in self.job.list_assignments(include_unassigned=False)
+                   if self._source_key(r) in keys]
+            try:
+                identity = normalize_identity(name)
+                self.job.reassign(ids, identity, [self.current_faces[face] for _key, face in pairs])
+            except (ValueError, OSError, cv2.error) as error:
+                self._log(f"Erro ao salvar edição: {error}")
+                messagebox.showerror("Erro ao salvar edição", str(error))
+                continue
+            self.edit_done |= keys
+            self.pending_identities.discard(identity)
+            self._log(f"Resolvido: {len(ids)} item(ns) -> {identity}")
+        self.staged.clear()
+        self._refresh_edit_records()
+        if not self.edit_items:
+            self._log("Todos os selecionados foram resolvidos")
+            self._exit_edit_mode()
             return
-        try:
-            identity = self._chosen_identity() or next(iter(self.edit_identities))
-            from src.gallery_builder import normalize_identity
+        self._sync_queue()
+        self._refresh_assignments()
+        self._refresh_identities()
+        self._refresh_counters()
+        self._show_current()
 
-            identity = normalize_identity(identity)
-        except ValueError as error:
-            self._log(f"Identidade inválida: {error}")
-            messagebox.showwarning("Identidade inválida", str(error))
-            return
-        indices = [int(item["index"]) for item in self.edit_items]
-        faces: list[DetectedFace] = []
-        for item in self.edit_items:
-            source = self._source_path_for_record(item)
-            face_idx = self.edit_record_face[int(item["index"])]
-            faces.append(self.faces_by_path[source][face_idx])
-        try:
-            saved = self.job.reassign(indices, identity, faces)
-        except ValueError as error:
-            self._log(f"Edição bloqueada: {error}")
-            messagebox.showwarning("Editar agregados", str(error))
-            return
-        except (OSError, cv2.error) as error:
-            self._log(f"Erro ao salvar edição: {error}")
-            messagebox.showerror("Erro ao salvar edição", str(error))
-            return
-        self._log(f"Edição salva: {len(indices)} item(ns) -> {identity} ({len(saved)} novo(s) crop(s))")
-        self.pending_identities.discard(identity)
-        self._exit_edit_mode()
-
-    def _exit_edit_mode(self) -> None:
+    def _exit_edit_mode(self):
         if not self.edit_mode:
             return
         self.edit_mode = False
-        self.edit_items = []
-        self.edit_record_face.clear()
+        self.edit_items, self.edit_record_face = [], {}
         self.edit_identities.clear()
-        self.queue_items = self._normal_queue_items
-        self.current_index = self._normal_current_index
-        self.current_path = None
+        self.agg_selected.clear()
+        self.staged.clear()
+        self.list_mode, self.viewing = self.prev_list, None
+        self.current_path, self.current_index = None, 0
         self.edit_banner.pack_forget()
-        self._refresh_assignments()
-        self._refresh_identities()
+        self._sync_queue()
         self._show_current()
         self._refresh_counters()
         self._log("Modo edição encerrado")
@@ -1943,7 +2310,7 @@ class GalleryApp:
     def _unassign_selected(self) -> None:
         indices = self._selected_assignment_indices()
         if not indices:
-            messagebox.showinfo("Agregados", "Marque um ou mais itens no grafo para desagregar.")
+            messagebox.showinfo("Atribuídos", "Marque um ou mais itens no grafo para desagregar.")
             return
         by_index = {int(item["index"]): item for item in self.assigned_records}
         labels = [f"{by_index[i].get('identity', '')} <- {Path(str(by_index[i].get('source_path', ''))).name}"
@@ -1951,20 +2318,23 @@ class GalleryApp:
         if not messagebox.askyesno("Desagregar", f"Desagregar {len(labels)} item(ns)?\n" + "\n".join(labels)):
             return
         done = 0
+        returned: list[Path] = []
         for idx in indices:
             try:
-                self.job.unassign(idx, delete_crop=False)
+                record = self.job.unassign(idx, delete_crop=False)
+                returned.append(self._source_path_for_record(record))
                 done += 1
             except (ValueError, OSError) as error:
                 self._log(f"Falha ao desagregar item {idx}: {error}")
-        self._log(f"Desagregados: {done} item(ns) (crops preservados no disco)")
+        self._log(f"Desatribuídos: {done} item(ns); imagem(ns) devolvida(s) à fila de revisão")
         self.agg_selected.clear()
         if self.edit_mode:
             self._exit_edit_mode()
-        else:
-            self._refresh_assignments()
-            self._refresh_counters()
-            self._refresh_identities()
+        self._sync_queue(add_paths=returned)
+        self._refresh_assignments()
+        self._refresh_counters()
+        self._refresh_identities()
+        self._show_current()
 
     def _finish(self) -> None:
         stats = self.job.stats()
@@ -1986,6 +2356,244 @@ class GalleryApp:
             self.root.destroy()
         except Exception:
             pass
+
+    def _build_extras(self):
+        self.list_mode, self.viewing = "with_face", None
+        self.edit_done, self.edit_total, self.prev_list = set(), 0, "with_face"
+        self._graph_sig = self._edit_shown = None
+        self.log_lines = []
+        self.cancel_edit_btn.configure(command=self._cancel_edit)
+        self.root.report_callback_exception = self._report_error
+        # contadores viram abas clicáveis
+        self.tabs = {}
+        names = {str(v): k for k, v in self.counter_vars.items()}
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, ttk.Label) and str(c.cget("textvariable")) in names:
+                    self.tabs[names[str(c.cget("textvariable"))]] = c
+                walk(c)
+        walk(self.root)
+        first = self.tabs["processed"]
+        self.counter_vars["editing"] = tk.StringVar()
+        self.tabs["editing"] = ttk.Label(first.master, textvariable=self.counter_vars["editing"])
+        self.tabs["editing"].pack(side="left", after=self.tabs["with_face"], padx=(0, 10))
+        for key, label in self.tabs.items():
+            label.configure(cursor="hand2", padding=(8, 3))
+            label.bind("<Button-1>", lambda _e, k=key: self._set_list(k))
+        # barra dos logs
+        bar = tk.Frame(self.log_frame, bg=CARD)
+        bar.pack(side="top", fill="x", padx=6, pady=(6, 0), before=self.log_text)
+        ttk.Button(bar, text="Limpar logs", command=self._clear_logs).pack(side="right")
+        tk.Label(bar, text="Pesquisar:", bg=CARD, fg=MUTED).pack(side="left")
+        self.log_query = tk.StringVar()
+        log_entry = ttk.Entry(bar, textvariable=self.log_query)
+        log_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.log_query.trace_add("write", lambda *_: self._render_logs())
+        log_entry.bind("<Return>", lambda _e: "break")
+        for entry in (self.search_entry, self.new_identity_entry, self.agg_search_entry, log_entry):
+            entry.bind("<Control-BackSpace>", self._delete_word)
+            entry.bind("<Escape>", self._entry_escape)
+
+    def _entry_escape(self, event):
+        if self.edit_mode:
+            self._cancel_edit()
+        else:
+            self._focus_photo()
+        return "break"
+
+    def _delete_word(self, event):
+        entry = event.widget
+        if entry.selection_present():
+            entry.delete("sel.first", "sel.last")
+        else:
+            end = entry.index("insert")
+            text = entry.get()[:end].rstrip(" _-")
+            start = max(text.rfind(c) for c in " _-") + 1
+            entry.delete(start, end)
+        return "break"
+
+    def _render_logs(self):
+        query = self.log_query.get().casefold()
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.insert("end", "\n".join(l for l in self.log_lines if query in l.casefold()))
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+        self._update_log_toggle()
+
+    def _clear_logs(self):
+        self.log_lines, self.log_count = [], 0
+        self._render_logs()
+
+    def _report_error(self, kind, error, trace):
+        import traceback
+        traceback.print_exception(kind, error, trace)
+        self._log(f"ERRO {kind.__name__}: {error}")
+
+    def _source_key(self, record):
+        return (str(record.get("source_path", "")), int(record.get("face_index", -1)))
+
+    def _lists(self):
+        files = self.job.list_input_images() if self.job.input_dir.is_dir() else []
+        records = self.job.list_assignments(include_unassigned=False)
+        assigned = {self._source_path_for_record(r) for r in records}
+        if self.edit_mode:
+            editing = {self._source_path_for_record(r) for r in self.edit_items}
+        else:
+            editing = {self._source_path_for_record(r) for r in records if int(r["index"]) in self.agg_selected}
+        lists = {k: [] for k in ("processed", "with_face", "editing", "no_face", "errors", "assigned")}
+        for path in files:
+            key = self.job._relative_key(path)
+            entry = self.job._manifest.get("status", {}).get(key)
+            if path in assigned:
+                lists["assigned"].append(path)
+            if path in editing:
+                lists["editing"].append(path)
+            if not isinstance(entry, dict):
+                continue
+            lists["processed"].append(path)
+            status = entry.get("status")
+            if status == "no_face":
+                lists["no_face"].append(path)
+            elif status == "error":
+                lists["errors"].append(path)
+            elif status != "ignored" and int(entry.get("n_faces", 0)) > self.job._resolved_face_count(entry, key):
+                lists["with_face"].append(path)
+        return files, lists
+
+    def _set_list(self, mode):
+        if self.edit_mode:
+            self._log("Em edição só os selecionados são exibidos. Resolva ou cancele (Esc).")
+            return
+        self.list_mode, self.viewing = mode, None
+        self.current_path, self.current_index = None, 0
+        self.staged.clear()
+        self._sync_queue()
+        self._show_current()
+        self._refresh_counters()
+
+    def _show_current(self):
+        self._show_current_full()
+        if self.current_path is None:
+            self.canvas.delete("all")
+            self.canvas.create_text(max(120, self.canvas.winfo_width() // 2), max(80, self.canvas.winfo_height() // 2),
+                                    text="Nenhuma imagem nesta lista", fill="#606a76")
+        elif self.edit_mode and self.current_path != self._edit_shown:
+            self._edit_shown = self.current_path
+            for record in self.edit_items:
+                if self._source_path_for_record(record) == self.current_path:
+                    self._last_identity = str(record.get("identity", ""))
+                    self._refresh_identities()
+                    break
+        self._refresh_assignments()
+
+    def _view_record(self, record):
+        path = self._source_path_for_record(record)
+        if self.edit_mode and path not in self.queue_items:
+            return
+        if not self.edit_mode:
+            self.list_mode = "assigned"
+        self.viewing = self._source_key(record)
+        self._sync_queue()
+        if path not in self.queue_items:
+            return
+        self.current_index = self.queue_items.index(path)
+        self._show_current()
+        face = int(record.get("face_index", -1))
+        if 0 <= face < len(self.current_faces):
+            self.selected_indices = {face}
+            self._show_current()
+        self._refresh_counters()
+
+    def _render_graph(self, groups):
+        if self.edit_mode:
+            keep = {int(r["index"]) for r in self.edit_items}
+            groups = {name: [r for r in rows if int(r["index"]) in keep or self._source_key(r) in self.edit_done]
+                      for name, rows in groups.items()}
+            groups = {name: rows for name, rows in groups.items() if rows}
+        highlight = self.current_path if self.edit_mode or self.list_mode in ("assigned", "editing") else None
+        signature = repr((groups, self.agg_expanded, self.staged, self.edit_mode, self.edit_done,
+                          self.edit_record_face, highlight, self.viewing))
+        if signature == self._graph_sig:
+            self._update_action_button()
+            return
+        self._graph_sig = signature
+        self._render_graph_full(groups)
+        rows = iter(self.graph_frame.winfo_children())
+        for name in sorted(groups):
+            next(rows, None)
+            if not self.agg_expanded.get(name, True):
+                continue
+            for record in groups[name]:
+                row = next(rows, None)
+                if row is None:
+                    break
+                label = row.winfo_children()[-1]
+                label.configure(cursor="hand2")
+                label.bind("<Button-1>", lambda _e, r=record: self._view_record(r))
+                if self.edit_mode and self._source_key(record) in self.edit_done:
+                    label.configure(text=f"{label.cget('text')}  ✓ resolvido", fg=SUCCESS)
+                path = self._source_path_for_record(record)
+                if path == highlight and (not self.viewing or self.viewing[0] != str(record.get("source_path"))
+                                          or self.viewing == self._source_key(record)):
+                    for widget in (row, *row.winfo_children()):
+                        widget.configure(bg="#354657")
+        self._update_action_button()
+
+    def _current_record_ids(self):
+        records = [r for r in self.assigned_records if self._source_path_for_record(r) == self.current_path]
+        viewed = [r for r in records if self._source_key(r) == self.viewing]
+        return {int(r["index"]) for r in (viewed or records)}
+
+    def _toggles_selection(self):
+        return not self.edit_mode and self.list_mode in ("assigned", "editing") and not self.staged
+
+    def _update_action_button(self):
+        state = "normal" if self.current_path else "disabled"
+        if self.edit_mode:
+            text = "Salvar edição (Enter)"
+        elif self._toggles_selection():
+            ids = self._current_record_ids()
+            marked = bool(ids) and ids <= self.agg_selected
+            text = ("Deselecionar" if marked else "Selecionar") + " para editar (Enter)"
+            state = "normal" if ids else "disabled"
+        else:
+            text = "Confirmar identidade (Enter)"
+        self.assign_btn.configure(text=text, state=state)
+
+    def _start_edit_mode(self):
+        if self.edit_mode:
+            return
+        self.edit_done, self.edit_total = set(), len(self.agg_selected)
+        self.prev_list, self._edit_shown, self.viewing = self.list_mode, None, None
+        self._start_edit_mode_full()
+        if self.edit_mode:
+            self.edit_total = len(self.edit_items)
+            self._sync_queue()
+            self._show_current()
+            self._refresh_counters()
+
+    def _refresh_edit_records(self):
+        old = {self._source_key(r): self.edit_record_face.get(int(r["index"])) for r in self.edit_items}
+        self.assigned_records = self.job.list_assignments(include_unassigned=False)
+        self.edit_items = [r for r in self.assigned_records
+                           if self._source_key(r) in old and self._source_key(r) not in self.edit_done]
+        self.edit_record_face = {int(r["index"]): old[self._source_key(r)] for r in self.edit_items}
+        self.agg_selected = set(self.edit_record_face)
+
+    def _cancel_edit(self):
+        if self.edit_mode and messagebox.askyesno(
+                "Cancelar edição", "Deseja realmente cancelar a edição?\nItens já resolvidos continuam salvos."):
+            self._exit_edit_mode()
+
+    def _ignore_current(self):
+        if self.current_path is None:
+            return
+        if self.current_faces:
+            self._ignore_current_full()
+            return
+        self.job.ignore_image(self.current_path)
+        self._advance_after_action()
 
 
 def launch_gallery(job: GalleryJob) -> None:
