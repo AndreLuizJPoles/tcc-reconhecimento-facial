@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
+import threading
 from typing import Callable
+from pathlib import Path
 
 from src.data.lfw import LFW_ROOT, load_splits, prepare_lfw
 from src.data.identity_datasets import SUPPORTED_DATASETS, prepare_identity_dataset
@@ -531,6 +532,7 @@ def run_enroll(
     argv: list[str] | None = None,
     extractor: FaceEmbedder | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     args = parse_args(argv)
     if args.command != "enroll":
@@ -541,7 +543,10 @@ def run_enroll(
         args.gallery,
         extractor,
         progress_callback=progress_callback,
+        cancel_event=cancel_event,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Geração cancelada pelo usuário.")
     if not gallery.records:
         raise ValueError(
             "Nenhum rosto cadastrado. Verifique as pastas em "

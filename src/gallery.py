@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Callable
 
 import numpy as np
@@ -47,6 +48,7 @@ class FaceGallery:
         gallery_dir: str | Path,
         extractor: FaceEmbedder,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        cancel_event: Event | None = None,
     ) -> tuple[FaceGallery, EnrollReport]:
         root = Path(gallery_dir)
         if not root.exists() or not root.is_dir():
@@ -61,70 +63,68 @@ class FaceGallery:
 
         records: list[GalleryRecord] = []
         skipped: list[str] = []
-        image_jobs = [
-            (identity_dir, image_path)
+        all_images = [
+            image_path
             for identity_dir in identity_dirs
-            for image_path in sorted(
-                path
-                for path in identity_dir.iterdir()
-                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
-            )
+            for image_path in sorted(identity_dir.iterdir())
+            if image_path.is_file() and image_path.suffix.lower() in IMAGE_SUFFIXES
         ]
-        total_images = len(image_jobs)
+        total_images = len(all_images)
         processed_images = 0
 
         for identity_dir in identity_dirs:
             identity = identity_dir.name
-            image_paths = [path for owner, path in image_jobs if owner == identity_dir]
+            image_paths = sorted(
+                path
+                for path in identity_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+            )
             if not image_paths:
                 skipped.append(f"{identity}: pasta sem imagens suportadas")
                 continue
 
             for image_path in image_paths:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Geração cancelada pelo usuário.")
+
                 try:
-                    try:
-                        image = load_image(image_path)
-                        if image.shape[:2] == ALIGNED_SHAPE:
-                            # Recorte já alinhado pelo gallery: não detectar de novo.
-                            embedding = extractor.embed_aligned([image], flip=False)[0]
+                    image = load_image(image_path)
+                    if image.shape[:2] == ALIGNED_SHAPE:
+                        embedding = extractor.embed_aligned([image], flip=False)[0]
+                        records.append(
+                            GalleryRecord(
+                                identity=identity,
+                                image_path=str(image_path),
+                                embedding=np.asarray(embedding, dtype=np.float32),
+                                bbox=np.array([0, 0, 112, 112], dtype=np.float32),
+                                det_score=1.0,
+                            )
+                        )
+                    else:
+                        detections = extractor.extract(image)
+                        if not detections:
+                            skipped.append(f"{image_path}: nenhum rosto detectado")
+                        elif len(detections) > 1:
+                            skipped.append(
+                                f"{image_path}: {len(detections)} rostos; "
+                                "cadastro ignorado para não escolher a pessoa errada"
+                            )
+                        else:
+                            detection = detections[0]
                             records.append(
                                 GalleryRecord(
                                     identity=identity,
                                     image_path=str(image_path),
-                                    embedding=np.asarray(embedding, dtype=np.float32),
-                                    bbox=np.array([0, 0, 112, 112], dtype=np.float32),
-                                    det_score=1.0,
+                                    embedding=detection.embedding,
+                                    bbox=detection.bbox,
+                                    det_score=detection.det_score,
                                 )
                             )
-                            continue
-                        detections = extractor.extract(image)
-                    except (ImageLoadError, ValueError) as error:
-                        skipped.append(f"{image_path}: {error}")
-                        continue
-
-                    if not detections:
-                        skipped.append(f"{image_path}: nenhum rosto detectado")
-                        continue
-                    if len(detections) > 1:
-                        skipped.append(
-                            f"{image_path}: {len(detections)} rostos; "
-                            "cadastro ignorado para não escolher a pessoa errada"
-                        )
-                        continue
-
-                    detection = detections[0]
-                    records.append(
-                        GalleryRecord(
-                            identity=identity,
-                            image_path=str(image_path),
-                            embedding=detection.embedding,
-                            bbox=detection.bbox,
-                            det_score=detection.det_score,
-                        )
-                    )
+                except (ImageLoadError, ValueError) as error:
+                    skipped.append(f"{image_path}: {error}")
                 finally:
                     processed_images += 1
-                    if progress_callback:
+                    if progress_callback is not None:
                         progress_callback(processed_images, total_images, str(image_path))
 
         report = EnrollReport(enrolled=len(records), skipped=skipped)
