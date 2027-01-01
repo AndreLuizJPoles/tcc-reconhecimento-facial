@@ -304,6 +304,8 @@ class GalleryJob:
             entry = statuses.get(key)
             if entry is None:
                 yield path
+            elif entry.get("status") == "pending":
+                yield path
             elif self.retry_errors and entry.get("status") == "error":
                 yield path
 
@@ -766,6 +768,69 @@ class GalleryJob:
                 entry["status"] = "detected"
                 entry.pop("skip_reason", None)
                 self._log(f"IGNORED {key}: rosto(s) {sorted(requested - assigned)} ignorado(s) pelo operador local")
+        self._update_stats()
+        self.save_manifest()
+
+    def list_ignored(self) -> dict[str, list[dict[str, Any]]]:
+        """Lista separadamente rostos ignorados e imagens ignoradas pelo operador."""
+        faces: list[dict[str, Any]] = []
+        images: list[dict[str, Any]] = []
+        for source_key, entry in self._manifest.get("status", {}).items():
+            if not isinstance(entry, dict):
+                continue
+            for face_index in entry.get("ignored_faces", []):
+                faces.append({
+                    "source_path": str(source_key),
+                    "face_index": int(face_index),
+                    "timestamp": entry.get("timestamp"),
+                    "reason": "rosto ignorado pelo operador local",
+                })
+            # Status ignored com n_faces > 0 representa rostos resolvidos por
+            # ignorância; não deve duplicar a mesma ocorrência na lista de imagens.
+            if entry.get("status") == "ignored" and int(entry.get("n_faces", 0)) == 0:
+                images.append({
+                    "source_path": str(source_key),
+                    "timestamp": entry.get("timestamp"),
+                    "reason": entry.get("skip_reason", "imagem ignorada pelo operador local"),
+                })
+        faces.sort(key=lambda item: (item["source_path"].casefold(), item["face_index"]))
+        images.sort(key=lambda item: item["source_path"].casefold())
+        return {"faces": faces, "images": images}
+
+    def restore_ignored_face(self, path: str | Path, face_index: int) -> None:
+        """Devolve um rosto ignorado à revisão sem alterar os demais rostos."""
+        key = self._relative_key(path)
+        entry = self._manifest.get("status", {}).get(key)
+        if not isinstance(entry, dict):
+            raise ValueError("A imagem não possui estado de detecção no manifesto.")
+        ignored = {int(index) for index in entry.get("ignored_faces", [])}
+        if int(face_index) not in ignored:
+            raise ValueError("Este rosto não está marcado como ignorado.")
+        ignored.discard(int(face_index))
+        if ignored:
+            entry["ignored_faces"] = sorted(ignored)
+        else:
+            entry.pop("ignored_faces", None)
+        entry.pop("skip_reason", None)
+        entry["timestamp"] = datetime.now().isoformat(timespec="seconds")
+        active = self._assigned_face_indices(key)
+        n_faces = int(entry.get("n_faces", 0))
+        entry["status"] = "assigned" if n_faces and len(active | ignored) >= n_faces and active else "detected"
+        self._log(f"RESTORED_FACE {key} face_index={face_index}: devolvido à revisão")
+        self._update_stats()
+        self.save_manifest()
+
+    def restore_ignored_image(self, path: str | Path) -> None:
+        """Marca uma imagem ignorada para nova detecção pelo worker."""
+        key = self._relative_key(path)
+        entry = self._manifest.get("status", {}).get(key)
+        if not isinstance(entry, dict) or entry.get("status") != "ignored" or int(entry.get("n_faces", 0)) != 0:
+            raise ValueError("A imagem não está na lista de imagens ignoradas.")
+        entry["status"] = "pending"
+        entry.pop("skip_reason", None)
+        entry.pop("error", None)
+        entry["timestamp"] = datetime.now().isoformat(timespec="seconds")
+        self._log(f"RESTORED_IMAGE {key}: devolvida à revisão/detecção")
         self._update_stats()
         self.save_manifest()
 

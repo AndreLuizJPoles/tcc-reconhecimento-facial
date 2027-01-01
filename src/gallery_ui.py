@@ -366,6 +366,7 @@ class GalleryApp:
         self.root = root
         self.job = job
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.detection_requests: queue.Queue[Path] = queue.Queue()
 
         self.stop_event = getattr(job, "stop_requested", None)
         if not isinstance(self.stop_event, threading.Event):
@@ -476,6 +477,8 @@ class GalleryApp:
         ttk.Label(head_row, text="Face Gallery Manager", style="Title.TLabel").pack(side="left")
         self.status_var = tk.StringVar(value="Processando")
         ttk.Label(head_row, textvariable=self.status_var, style="Status.TLabel").pack(side="right")
+        self.reload_progress = ttk.Progressbar(head_row, mode="indeterminate", length=110)
+        self._reload_path: Path | None = None
         ttk.Label(header, text="Galerie facial - Gerenciamento de identidades", background=HEADER, foreground=MUTED, font=("Segoe UI", 9)).pack(anchor="w", pady=(1, 0))
         self.paths_var = tk.StringVar()
         self.paths_label = ttk.Label(header, background=HEADER, foreground=MUTED, font=("Segoe UI", 8))
@@ -501,7 +504,7 @@ class GalleryApp:
         counters = ttk.Frame(body, padding=(14, 0, 14, 2))
         counters.pack(fill="x")
         self.counter_vars: dict[str, tk.StringVar] = {}
-        for label, key in (("Processadas", "processed"), ("Com rosto", "with_face"), ("Sem rosto", "no_face"), ("Erros", "errors"), ("Atribuídas", "assigned")):
+        for label, key in (("Processadas", "processed"), ("Com rosto", "with_face"), ("Sem rosto", "no_face"), ("Rostos ignorados", "ignored_faces"), ("Imagens ignoradas", "ignored_images"), ("Erros", "errors"), ("Atribuídas", "assigned")):
             var = tk.StringVar(value=f"{label}: 0")
             self.counter_vars[key] = var
             ttk.Label(counters, textvariable=var, foreground=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 10))
@@ -775,6 +778,7 @@ class GalleryApp:
         if self.worker and self.worker.is_alive():
             self.worker.join(timeout=2.0)
         self.stop_event = threading.Event()
+        self.detection_requests = queue.Queue()
         from src.gallery_builder import GalleryJob
 
         self.job = GalleryJob(
@@ -1288,9 +1292,11 @@ class GalleryApp:
         _files, lists = self._lists()
         active = "editing" if self.edit_mode else self.list_mode
         titles = {"processed": "Processadas", "with_face": "Com rosto", "editing": "Editando",
-                  "no_face": "Sem rosto", "errors": "Erros", "assigned": "Atribuídas"}
+                  "no_face": "Sem rosto", "ignored_faces": "Rostos ignorados", "ignored_images": "Imagens ignoradas",
+                  "errors": "Erros", "assigned": "Atribuídas"}
         for key, title in titles.items():
-            self.counter_vars[key].set(f"{title}: {len(lists[key])}")
+            count = len(self.job.list_ignored()["faces"]) if key == "ignored_faces" else len(lists[key])
+            self.counter_vars[key].set(f"{title}: {count}")
             self.tabs[key].configure(
                 background=ACCENT if key == active else BG,
                 foreground="#ffffff" if key == active else MUTED,
@@ -1304,7 +1310,8 @@ class GalleryApp:
         self.progress_title.set(f"{label}: {done} de {total}  |  Lista: {titles[active]}")
         self.progress_pct.set(f"{int(pct)}% concluído")
         finished = bool(_files) and len(lists["processed"]) == len(_files) and not self.job.pending_review_count()
-        self.status_var.set("EDITANDO" if self.edit_mode else "Concluído" if finished else "Processando")
+        if self._reload_path is None:
+            self.status_var.set("EDITANDO" if self.edit_mode else "Concluído" if finished else "Processando")
         if finished and not self.edit_mode and not self._finalized:
             self.finish_btn.pack(side="right", padx=(0, 8))
         else:
@@ -1499,6 +1506,22 @@ class GalleryApp:
                 files = self.job.sync_input_files()
                 self.events.put(("sync", files))
                 found_any = False
+                try:
+                    forced_path = self.detection_requests.get_nowait()
+                except queue.Empty:
+                    forced_path = None
+                if forced_path is not None:
+                    found_any = True
+                    self.events.put(("processing", forced_path))
+                    try:
+                        faces = self.job.detect_image(forced_path)
+                    except (ImageLoadError, ValueError, cv2.error, OSError) as error:
+                        self.job.record_result(forced_path, [], error=error)
+                        self.events.put(("detected", (forced_path, [], str(error))))
+                    else:
+                        self.job.record_result(forced_path, faces, error=None)
+                        self.events.put(("detected", (forced_path, faces, None)))
+                    continue
                 for path in self.job.iter_new_images():
                     if self.stop_event.is_set():
                         break
@@ -1543,6 +1566,8 @@ class GalleryApp:
                     self._refresh_counters()
                 elif kind == "detected":
                     path, faces, error = payload
+                    if path == self._reload_path:
+                        self._stop_reload_loading()
                     self._on_detection(path, faces, error)
                 elif kind == "idle":
                     self._refresh_counters()
@@ -1555,6 +1580,7 @@ class GalleryApp:
                         self._log("Tudo revisado. Observando a pasta por novas imagens…")
                         self._done_announced = True
                 elif kind == "fatal":
+                    self._stop_reload_loading()
                     self._log(f"Erro: {payload}")
                     messagebox.showerror("Face Gallery Manager", str(payload))
                     self._refresh_counters()
@@ -1869,6 +1895,12 @@ class GalleryApp:
         menu = tk.Menu(self.root, tearoff=0, bg=FIELD, fg=INK, activebackground=ACCENT, activeforeground="#ffffff")
         if self.current_path is not None:
             menu.add_command(label="Ver no diretório", command=self._show_current_in_directory)
+            source_key = self.job._relative_key(self.current_path)
+            if not self.job._assigned_face_indices(source_key):
+                menu.add_command(
+                    label="Recarregar detecção facial",
+                    command=self._reload_current_detection,
+                )
         menu.add_command(label="Trocar diretório de imagens...", command=self._change_input_dir)
         menu.add_separator()
         menu.add_command(label="Mostrar em tela cheia (F11)", command=self._toggle_fullscreen)
@@ -2007,9 +2039,14 @@ class GalleryApp:
             if any(index in indices for indices in self.staged.values()):
                 marks += "+"
             label = f"#{rank} {marks}".strip()
+            command = (
+                (lambda i=index: self._restore_ignored_face(i))
+                if self.list_mode == "ignored_faces" and index in self.ignored_face_indices
+                else (lambda i=index: self._on_crop_click(i))
+            )
             self._add_tile(
                 row, photo, label, selected=index in self.selected_indices,
-                command=lambda i=index: self._on_crop_click(i),
+                command=command,
             ).pack(side="left", padx=(0, 5))
         if row is None or len(ordered) % STACK_PER_ROW == 0:
             row = tk.Frame(self.stack_frame, bg=CARD)
@@ -2441,7 +2478,10 @@ class GalleryApp:
             editing = {self._source_path_for_record(r) for r in self.edit_items}
         else:
             editing = {self._source_path_for_record(r) for r in records if int(r["index"]) in self.agg_selected}
-        lists = {k: [] for k in ("processed", "with_face", "editing", "no_face", "errors", "assigned")}
+        ignored = self.job.list_ignored()
+        ignored_face_paths = {self.job.input_dir / Path(item["source_path"]) for item in ignored["faces"]}
+        ignored_image_paths = {self.job.input_dir / Path(item["source_path"]) for item in ignored["images"]}
+        lists = {k: [] for k in ("processed", "with_face", "editing", "no_face", "errors", "assigned", "ignored_faces", "ignored_images")}
         for path in files:
             key = self.job._relative_key(path)
             entry = self.job._manifest.get("status", {}).get(key)
@@ -2453,11 +2493,16 @@ class GalleryApp:
                 continue
             lists["processed"].append(path)
             status = entry.get("status")
+            n_faces = int(entry.get("n_faces", 0))
             if status == "no_face":
                 lists["no_face"].append(path)
             elif status == "error":
                 lists["errors"].append(path)
-            elif status != "ignored" and int(entry.get("n_faces", 0)) > self.job._resolved_face_count(entry, key):
+            if path in ignored_image_paths:
+                lists["ignored_images"].append(path)
+            if path in ignored_face_paths:
+                lists["ignored_faces"].append(path)
+            if status not in ("ignored", "no_face", "error") and n_faces > self.job._resolved_face_count(entry, key):
                 lists["with_face"].append(path)
         return files, lists
 
@@ -2474,6 +2519,11 @@ class GalleryApp:
 
     def _show_current(self):
         self._show_current_full()
+        if self.current_path is not None and self.list_mode == "ignored_faces" and not self.edit_mode:
+            self.selected_indices = set(self.ignored_face_indices)
+            self._render_photo()
+            self._render_stack()
+            self._render_preview()
         if self.current_path is None:
             self.canvas.delete("all")
             self.canvas.create_text(max(120, self.canvas.winfo_width() // 2), max(80, self.canvas.winfo_height() // 2),
@@ -2550,6 +2600,17 @@ class GalleryApp:
 
     def _update_action_button(self):
         state = "normal" if self.current_path else "disabled"
+        if not self.edit_mode and self.list_mode == "ignored_images":
+            text = "Tentar detecção novamente"
+            self.assign_btn.configure(command=self._reload_current_detection, text=text, state=state)
+            self.ignore_btn.configure(text="Retornar à revisão", command=self._restore_current_ignored_image, state=state)
+            return
+        if not self.edit_mode and self.list_mode == "ignored_faces":
+            self.assign_btn.configure(text="Selecione um rosto ignorado", state="disabled", command=self._confirm)
+            self.ignore_btn.configure(text="Retornar à revisão", command=self._restore_current_ignored_faces, state=state)
+            return
+        self.ignore_btn.configure(text="Ignorar (Espaço)", command=self._ignore_current, state=state)
+        self.assign_btn.configure(command=self._confirm)
         if self.edit_mode:
             text = "Salvar edição (Enter)"
         elif self._toggles_selection():
@@ -2585,6 +2646,90 @@ class GalleryApp:
         if self.edit_mode and messagebox.askyesno(
                 "Cancelar edição", "Deseja realmente cancelar a edição?\nItens já resolvidos continuam salvos."):
             self._exit_edit_mode()
+
+    def _restore_ignored_face(self, face_index: int) -> None:
+        if self.current_path is None or face_index not in self.ignored_face_indices:
+            return
+        path = self.current_path
+        self.job.restore_ignored_face(path, face_index)
+        self.list_mode = "with_face"
+        self.viewing = None
+        self._sync_resolved_face_indices()
+        self._sync_queue()
+        self._show_current()
+        self._refresh_counters()
+        self._log(f"Rosto #{face_index + 1} de {path.name} devolvido à revisão")
+
+    def _restore_current_ignored_faces(self) -> None:
+        if self.current_path is None:
+            return
+        indices = sorted(self.ignored_face_indices)
+        if not indices:
+            return
+        path = self.current_path
+        for index in indices:
+            self.job.restore_ignored_face(path, index)
+        self.list_mode = "with_face"
+        self.viewing = None
+        self._sync_resolved_face_indices()
+        self._sync_queue()
+        self._show_current()
+        self._refresh_counters()
+        self._log(f"{len(indices)} rosto(s) de {path.name} devolvido(s) à revisão")
+
+    def _restore_current_ignored_image(self) -> None:
+        if self.current_path is None:
+            return
+        path = self.current_path
+        self.job.restore_ignored_image(path)
+        self.list_mode = "with_face"
+        self.viewing = None
+        self._sync_queue()
+        self._refresh_counters()
+        self.detection_requests.put(path)
+        self._log(f"Imagem {path.name} devolvida à revisão; detecção facial solicitada")
+
+    def _start_reload_loading(self, path: Path) -> None:
+        self._reload_path = path
+        self.status_var.set("Recarregando detecção...")
+        self.reload_progress.pack(side="right", padx=(0, 8))
+        self.reload_progress.start(12)
+
+    def _stop_reload_loading(self) -> None:
+        self.reload_progress.stop()
+        self.reload_progress.pack_forget()
+        self._reload_path = None
+        self.status_var.set("Processando")
+
+    def _reload_current_detection(self) -> None:
+        if self.current_path is None or self._reload_path is not None:
+            return
+        path = self.current_path
+        key = self.job._relative_key(path)
+        if self.job._assigned_face_indices(key):
+            messagebox.showwarning(
+                "Detecção não recarregada",
+                "Esta imagem possui rostos já atribuídos. Remova as associações gravadas antes de recarregar a detecção.",
+            )
+            return
+
+        current_face_indices = set(range(len(self.current_faces)))
+        staged_here = any(
+            indices & current_face_indices
+            for indices in self.staged.values()
+        )
+        if staged_here:
+            messagebox.showwarning(
+                "Detecção não recarregada",
+                "Esta imagem possui rostos com badges de associação pendente. Remova as badges antes de recarregar a detecção.",
+            )
+            return
+        if not path.is_file():
+            messagebox.showerror("Detecção facial", "O arquivo da imagem não foi encontrado.")
+            return
+        self._start_reload_loading(path)
+        self.detection_requests.put(path)
+        self._log(f"Nova detecção facial solicitada para {path.name}")
 
     def _ignore_current(self):
         if self.current_path is None:
