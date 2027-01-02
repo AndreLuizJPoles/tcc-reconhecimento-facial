@@ -24,6 +24,12 @@ def _write_image(path: Path, size: tuple[int, int] = (80, 60)) -> Path:
     return path
 
 
+def _crop_jpeg(face: DetectedFace) -> bytes:
+    ok, encoded = cv2.imencode(".jpg", face.aligned, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    return encoded.tobytes()
+
+
 def _face(
     source: Path,
     face_index: int = 0,
@@ -323,11 +329,18 @@ def test_run_gallery_headless_and_dispatch(monkeypatch, tmp_path, capsys) -> Non
     # Nenhuma atribuição automática em modo headless.
     assert json.loads((tmp_path / "out" / "gallery_manifest.json").read_text(encoding="utf-8"))["assignments"] == []
 
-    # Sem --headless, delega lazy para src.gallery_ui.launch_gallery.
+    # A verificação de dispatch da UI fica no teste isolado abaixo (sem tkinter).
+
+
+def test_run_gallery_ui_dispatch_requires_tkinter(monkeypatch, tmp_path) -> None:
+    """A verificação da UI fica isolada para não quebrar a coleta sem tkinter."""
+    pytest.importorskip("tkinter")
+    root = tmp_path / "all"
+    _write_image(root / "a.jpg")
     launched: list[GalleryJob] = []
     monkeypatch.setattr("src.gallery_ui.launch_gallery", lambda job: launched.append(job), raising=False)
-    ui_payload = run(["gallery", "--input", str(root), "--output", str(tmp_path / "out")])
-    assert ui_payload == {"launched_ui": True, "manifest": str(tmp_path / "out" / "gallery_manifest.json")}
+    payload = run(["gallery", "--input", str(root), "--output", str(tmp_path / "out")])
+    assert payload == {"launched_ui": True, "manifest": str(tmp_path / "out" / "gallery_manifest.json")}
     assert len(launched) == 1
 
 
@@ -448,10 +461,12 @@ def test_unassign_and_delete_crop(tmp_path) -> None:
     assert items[0]["identity"] == "Ana_Souza"
     assert items[0]["crop_exists"] is True
 
-    record = job.unassign(items[0]["index"], delete_crop=False)
+    record = job.unassign(items[0]["index"])
     assert record["unassigned_at"]
     assert record["unassigned_by"] == "operador_local"
-    assert saved[0].is_file()
+    assert record["crop_deleted_at"]
+    assert not saved[0].exists()
+    assert not saved[0].parent.exists()
     assert crop_sha not in job._manifest.get("sha256_index", {})
     assert job.list_assignments() == []
     assert job.list_assignments(include_unassigned=True)[0]["unassigned_at"]
@@ -507,6 +522,11 @@ def test_reassign_moves_identity_and_keeps_history(tmp_path) -> None:
     assert moved[0].is_file()
     assert hashlib.sha256(moved[0].read_bytes()).hexdigest() == crop_sha
     assert job._manifest["sha256_index"][crop_sha] == "Bruno_Lima"
+    assert not saved[0].exists()
+    assert not saved[0].parent.exists()
+    status = job._manifest["status"]["a.jpg"]
+    assert status["assigned"] == 1
+    assert status["identities"] == ["Bruno_Lima"]
 
     all_items = job.list_assignments(include_unassigned=True)
     assert len(all_items) == 2
@@ -529,9 +549,15 @@ def test_reassign_blocks_duplicate_and_name_collision(tmp_path) -> None:
     job.assign_identity("Ana Souza", [face1])
     job.assign_identity("Bruno Lima", [face2])
     bruno_idx = job.list_assignments()[1]["index"]
-    with pytest.raises(ValueError, match="Recorte duplicado"):
-        job.reassign([bruno_idx], "Bruno Lima", [face1])
+    with pytest.raises(ValueError, match="não corresponde ao registro"):
+        job.reassign([bruno_idx], "Bruno Lima", [_face(source, face_index=1, color=91)])
     assert len(job.list_assignments()) == 2
+
+    # SHA divergente não pode sobrescrever o índice nem deixar crop antigo órfão.
+    with pytest.raises(ValueError, match="não corresponde ao registro"):
+        job.reassign([bruno_idx], "Carla Souza", [_face(source, face_index=1, color=91)])
+    assert job._manifest["sha256_index"].get(hashlib.sha256(_crop_jpeg(face1)).hexdigest()) == "Ana_Souza"
+    assert not (tmp_path / "out" / "Carla_Souza").exists()
 
     (tmp_path / "out" / "carla_souza").mkdir(parents=True)
     ana_idx = job.list_assignments()[0]["index"]
@@ -570,7 +596,8 @@ def test_unassign_last_association_returns_image_to_review(tmp_path) -> None:
     assert job.stats()["assigned"] == 0
     assert job.list_assignments() == []
     assert job.list_assignments(include_unassigned=True)[0]["unassigned_at"]
-    assert "DESASSIGNED a.jpg <- Ana_Souza" in job.log_path.read_text(encoding="utf-8")
+    assert "DESASSIGNED+DELETED_CROP a.jpg <- Ana_Souza" in job.log_path.read_text(encoding="utf-8")
+    assert not (tmp_path / "out" / "Ana_Souza").exists()
 
 
 def test_unassign_one_of_two_associations_keeps_image_pending(tmp_path) -> None:
@@ -598,7 +625,8 @@ def test_unassign_one_of_two_associations_keeps_image_pending(tmp_path) -> None:
     assert entry["identities"] == ["Bruno_Lima"]
     assert job.pending_review_count() == 1
     assert job.stats()["assigned"] == 1
-    assert first_crop.is_file()
+    assert not first_crop.exists()
+    assert not first_crop.parent.exists()
     remaining = job.list_assignments()
     assert len(remaining) == 1
     assert remaining[0]["identity"] == "Bruno_Lima"
@@ -622,15 +650,10 @@ def test_remove_identity_blocks_active_crops_and_respects_nonempty_folder(tmp_pa
     history_count = len(job.list_assignments(include_unassigned=True))
     job.remove_identity("ana_souza")  # comparação por identity_key
     assert "Ana_Souza" not in job._manifest["identities"]
-    assert "Ana_Souza" in job.identities()  # pasta não é apagada com arquivos
-    assert folder.is_dir() and saved[0].is_file()
+    assert "Ana_Souza" not in job.identities()
+    assert not folder.exists() and not saved[0].exists()
     assert len(job.list_assignments(include_unassigned=True)) == history_count
     assert "IDENTITY_REMOVED Ana_Souza" in job.log_path.read_text(encoding="utf-8")
-
-    saved[0].unlink()
-    job.remove_identity("Ana Souza")
-    assert not folder.exists()
-    assert "Ana_Souza" not in job.identities()
 
 
 def test_remove_identity_allows_only_superseded_records(tmp_path) -> None:
@@ -687,3 +710,306 @@ def test_sync_input_files_prunes_status_without_touching_assignments(tmp_path) -
     assert job.stats()["total"] == 1
     assert job.stats()["processed"] == 1
     assert job.list_assignments() == assignments_before
+
+
+def _assert_no_residue(job: GalleryJob) -> None:
+    """Invariante: disco e manifesto coerentes com os registros ativos."""
+    active = job.list_assignments()
+    active_paths = {Path(r["saved_path"]).resolve() for r in active if r.get("saved_path")}
+    disk_images = {
+        p.resolve()
+        for p in job.output_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    } if job.output_dir.is_dir() else set()
+    assert disk_images == active_paths
+    for folder in job.output_dir.iterdir():
+        if folder.is_dir():
+            assert any(folder.iterdir()), f"pasta de identidade vazia: {folder}"
+    active_shas = {r["sha256"] for r in active}
+    assert set(job._manifest["sha256_index"]) <= active_shas
+    for key, entry in job._manifest["status"].items():
+        active_for_key = [r for r in active if r["source_path"] == key]
+        assert entry["assigned"] == len({int(r["face_index"]) for r in active_for_key})
+        assert entry["identities"] == sorted({r["identity"] for r in active_for_key})
+
+
+class _StubExtractor:
+    """Extrator offline mínimo para FaceGallery.enroll (112x112 já alinhado)."""
+
+    name = "stub"
+
+    def embed_aligned(self, images, *, flip=False, batch_size=32):
+        import numpy as np
+
+        if isinstance(images, np.ndarray) and images.ndim == 3:
+            images = [images]
+        return np.tile(np.array([1.0, 0.0, 0.0], dtype=np.float32), (len(images), 1))
+
+    def extract(self, image):
+        raise AssertionError("crops gravados devem vir alinhados 112x112")
+
+
+def _enroll_identities(job: GalleryJob) -> set[str]:
+    from src.gallery import FaceGallery
+
+    gallery, _report = FaceGallery.enroll(job.output_dir, _StubExtractor())
+    return {r.identity for r in gallery.records}
+
+
+def test_unassign_default_removes_crop_folder_sha_status_and_enroll(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    job.record_result(source, [_face(source, color=77)])
+    saved = job.assign_identity("Ana Souza", [_face(source, color=77)])
+    assert _enroll_identities(job) == {"Ana_Souza"}
+
+    record = job.unassign(job.list_assignments()[0]["index"])
+    assert record["crop_deleted_at"] and record["crop_deleted_by"] == "operador_local"
+    assert record["crop_deleted_reason"]
+    assert not saved[0].exists()
+    assert not (tmp_path / "out" / "Ana_Souza").exists()
+    assert job._manifest["sha256_index"] == {}
+    assert job._manifest["status"]["a.jpg"]["assigned"] == 0
+    assert job._manifest["status"]["a.jpg"]["identities"] == []
+    assert job._manifest["status"]["a.jpg"]["status"] == "detected"
+    assert len(job.list_assignments(include_unassigned=True)) == 1  # histórico preservado
+    _assert_no_residue(job)
+    with pytest.raises(ValueError, match="Nenhuma identidade"):
+        _enroll_identities(job)
+
+
+def test_reassign_removes_old_crop_updates_status_and_enroll(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=88)
+    job.record_result(source, [face])
+    saved = job.assign_identity("Ana Souza", [face])
+    idx = job.list_assignments()[0]["index"]
+    moved = job.reassign([idx], "Bruno Costa", [face])
+    assert not saved[0].exists()
+    assert not saved[0].parent.exists()
+    assert job._manifest["status"]["a.jpg"]["assigned"] == 1
+    assert job._manifest["status"]["a.jpg"]["identities"] == ["Bruno_Costa"]
+    assert _enroll_identities(job) == {"Bruno_Costa"}
+    _assert_no_residue(job)
+
+    # SHA divergente é rejeitado sem alterar índice, arquivos nem manifesto.
+    other = _face(source, face_index=1, color=99)
+    with pytest.raises(ValueError, match="não corresponde ao registro"):
+        job.reassign([job.list_assignments()[0]["index"]], "Carla Souza", [other])
+    assert job._manifest["sha256_index"] == {hashlib.sha256(_crop_jpeg(face)).hexdigest(): "Bruno_Costa"}
+    assert len(job.list_assignments()) == 1
+    assert not (tmp_path / "out" / "Carla_Souza").exists()
+    _assert_no_residue(job)
+
+
+def test_remove_identity_cleans_orphan_files(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    saved = job.assign_identity("Ana Souza", [_face(source, color=77)])
+    job.unassign(job.list_assignments()[0]["index"])
+    folder = saved[0].parent
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_image(folder / "orfao.jpg")  # resíduo sem registro ativo
+    _write_image(folder / "sub" / "outro_orfao.jpg")
+    job.remove_identity("Ana Souza")
+    assert not folder.exists()
+    assert "Ana_Souza" not in job.identities()
+    assert job._manifest["sha256_index"] == {}
+    _assert_no_residue(job)
+
+
+def test_output_dir_inside_input_dir_is_ignored(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, root / "galeria")
+    saved = job.assign_identity("Ana Souza", [_face(source, color=77)])
+    assert saved[0].is_file()
+    assert [p.name for p in job.list_input_images()] == ["a.jpg"]
+    assert list(job.iter_new_images()) == []  # a.jpg já tem status registrado
+    assert job.sync_input_files() == [source]
+    assert job.stats()["total"] == 1
+    _assert_no_residue(job)
+
+
+def test_sync_input_files_preserves_state_when_input_unavailable(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    job.record_result(source, [_face(source, color=77)])
+    job.assign_identity("Ana Souza", [_face(source, color=77)])
+    before = json.loads(job.manifest_path.read_text(encoding="utf-8"))
+
+    root.rename(tmp_path / "all_renamed")
+    assert job.sync_input_files() == []
+    assert json.loads(job.manifest_path.read_text(encoding="utf-8")) == before
+    assert "SYNC_SKIPPED" in job.log_path.read_text(encoding="utf-8")
+
+    (tmp_path / "all").mkdir()
+    monkeypatch.setattr(job, "list_input_images", lambda: (_ for _ in ()).throw(OSError("acesso negado")))
+    assert job.sync_input_files() == []
+    assert json.loads(job.manifest_path.read_text(encoding="utf-8")) == before
+
+
+def test_delete_crop_cleans_empty_folder_sha_and_status(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=77)
+    job.record_result(source, [face])
+    job.assign_identity("Ana Souza", [face])
+    idx = job.list_assignments()[0]["index"]
+    saved = Path(job.list_assignments()[0]["saved_path"])
+    job.delete_crop(idx)
+    assert not saved.exists()
+    assert not saved.parent.exists()
+    assert job._manifest["sha256_index"] == {}
+    assert job._manifest["status"]["a.jpg"]["assigned"] == 0
+    _assert_no_residue(job)
+
+
+def test_unassign_shared_crop_never_deletes_other_active_file(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=77)
+    job.record_result(source, [face])
+    job.assign_identity("Ana Souza", [face])
+    shared = Path(job.list_assignments()[0]["saved_path"])
+    # Segundo registro ativo aponta para o mesmo arquivo físico.
+    records = job._manifest["assignments"]
+    twin = dict(records[0])
+    twin["identity"] = "Bruno Costa"
+    twin["saved_path"] = str(shared)
+    records.append(twin)
+    job.unassign(0)
+    assert shared.is_file()
+    assert len(job.list_assignments()) == 1
+
+
+def test_reassign_accepts_manifest_index_different_from_face_index(tmp_path) -> None:
+    root = tmp_path / "all"
+    first_source = _write_image(root / "a.jpg")
+    source = _write_image(root / "b.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    first = _face(first_source, face_index=0, color=31)
+    face = _face(source, face_index=0, color=47)
+    job.record_result(first_source, [first])
+    job.record_result(source, [face])
+    job.assign_identity("Ana Souza", [first])
+    job.assign_identity("Bruno Lima", [face])
+
+    record = next(r for r in job.list_assignments() if r["source_path"] == "b.jpg")
+    assert record["index"] == 1 and record["face_index"] == 0
+    changed_face = _face(source, face_index=0, color=48)
+    moved = job.reassign([record["index"]], "Carla Souza", [changed_face])
+
+    assert len(moved) == 1
+    assert {r["identity"] for r in job.list_assignments()} == {"Ana_Souza", "Carla_Souza"}
+
+
+def test_unassign_and_delete_crop_refuse_paths_outside_output(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    for operation in ("unassign", "delete_crop"):
+        job = GalleryJob(root, tmp_path / f"out_{operation}")
+        face = _face(source, color=66)
+        job.assign_identity("Ana Souza", [face])
+        external = tmp_path / f"important_{operation}.jpg"
+        external.write_bytes(b"keep this file")
+        idx = job.list_assignments()[0]["index"]
+        job._manifest["assignments"][idx]["saved_path"] = str(external)
+
+        with pytest.raises(ValueError, match="fora da pasta de saída"):
+            getattr(job, operation)(idx)
+
+        assert external.read_bytes() == b"keep this file"
+        assert len(job.list_assignments()) == 1
+        assert not job.list_assignments()[0].get("unassigned_at")
+
+    job = GalleryJob(root, tmp_path / "out_reassign")
+    face = _face(source, color=75)
+    job.assign_identity("Ana Souza", [face])
+    external = tmp_path / "important_reassign.jpg"
+    external.write_bytes(b"keep this file")
+    job._manifest["assignments"][0]["saved_path"] = str(external)
+    with pytest.raises(ValueError, match="fora da pasta de saída"):
+        job.reassign([0], "Bruno Lima", [face])
+    assert external.read_bytes() == b"keep this file"
+    assert job.list_assignments()[0]["identity"] == "Ana_Souza"
+
+
+def test_reassign_to_existing_same_sha_does_not_leave_orphan(tmp_path) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, face_index=0, color=99)
+    old_path = job.assign_identity("Ana Souza", [face])[0]
+    digest = hashlib.sha256(old_path.read_bytes()).hexdigest()
+
+    target_dir = job.output_dir / "Carla_Souza"
+    target_dir.mkdir(parents=True)
+    target_path = target_dir / "Carla_Souza_0001.jpg"
+    target_path.write_bytes(old_path.read_bytes())
+    target_record = dict(job._manifest["assignments"][0])
+    target_record["identity"] = "Carla_Souza"
+    target_record["saved_path"] = str(target_path)
+    job._manifest["assignments"].append(target_record)
+    job._manifest["sha256_index"][digest] = "Carla_Souza"
+
+    moved = job.reassign([0], "Carla Souza", [face])
+
+    assert moved == []
+    assert not old_path.exists()
+    assert list(target_dir.glob("*.jpg")) == [target_path]
+    _assert_no_residue(job)
+
+
+def test_reassign_write_failure_rolls_back_entire_batch(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    faces = [_face(source, face_index=0, color=108), _face(source, face_index=1, color=138)]
+    old_paths = job.assign_identity("Ana Souza", faces)
+    new_dir = job.output_dir / "Bruno_Lima"
+    new_paths = [new_dir / f"Bruno_Lima_{index:04d}.jpg" for index in (1, 2)]
+    paths = iter(new_paths)
+    monkeypatch.setattr(job, "next_available_path", lambda _identity: next(paths))
+    original_open = Path.open
+
+    def fail_second_crop(path, *args, **kwargs):
+        if path == new_paths[1]:
+            raise OSError("disco cheio")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_second_crop)
+    with pytest.raises(OSError, match="disco cheio"):
+        job.reassign([0, 1], "Bruno Lima", faces)
+
+    assert all(path.is_file() for path in old_paths)
+    assert len(job.list_assignments()) == 2
+    assert {r["identity"] for r in job.list_assignments()} == {"Ana_Souza"}
+    assert not new_dir.exists() or not list(new_dir.iterdir())
+
+
+def test_reassign_manifest_failure_rolls_back_files_and_state(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "all"
+    source = _write_image(root / "a.jpg")
+    job = GalleryJob(root, tmp_path / "out")
+    face = _face(source, color=188)
+    old_path = job.assign_identity("Ana Souza", [face])[0]
+
+    def fail_save():
+        raise OSError("manifesto indisponível")
+
+    monkeypatch.setattr(job, "save_manifest", fail_save)
+    with pytest.raises(OSError, match="manifesto indisponível"):
+        job.reassign([0], "Bruno Lima", [face])
+
+    assert old_path.is_file()
+    assert len(job.list_assignments()) == 1
+    assert job.list_assignments()[0]["identity"] == "Ana_Souza"
+    assert not (job.output_dir / "Bruno_Lima").exists()

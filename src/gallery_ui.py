@@ -73,7 +73,7 @@ BGR_EDIT = (60, 178, 240)
 NEW_IDENTITY_PLACEHOLDER = "Nome Sobrenome [Sobrenome ...]"
 SEARCH_PLACEHOLDER = "Buscar identidade..."
 AGG_SEARCH_PLACEHOLDER = "Buscar atribuídos..."
-DIR_BUTTON_SUFFIX = "   (Selecionar Diretório)"
+DIR_BUTTON_SUFFIX = "   Alterar"
 
 
 def _bgr_to_photoimage(image: np.ndarray, max_size: tuple[int, int] | None = None) -> tk.PhotoImage:
@@ -148,28 +148,27 @@ def _open_in_explorer(path: Path) -> None:
 
 
 def _ellipsize_for_width(
-    widget: tk.Misc, text: str, *, padding: int = 12, suffix: str = DIR_BUTTON_SUFFIX,
+    widget: tk.Misc, text: str, *, padding: int = 12,
 ) -> str:
     """Abrevia o texto com '…' para caber na largura atual do widget."""
     available = int(widget.winfo_width()) - padding
     if available <= 20:
         # Antes do primeiro Configure, limita a largura pedida para não estourar o layout.
-        return text[:58] + "…" + suffix if len(text) > 58 + len(suffix) else text
+        return text[:58] + "…"
     try:
         font = tkfont.Font(font=widget.cget("font"))
     except (tk.TclError, TypeError):
         return text
     if font.measure(text) <= available:
         return text
-    # Preserva o prefixo da unidade (ex.: 'E:\') e o sufixo '(Selecionar Diretório)'.
+    # Preserva o prefixo da unidade (ex.: 'E:\') e o sufixo 'Alterar'.
     head = text[:3] if len(text) >= 3 and text[1:3] == ":\\" else ""
     body = text[len(head):]
-    suffix_fit = suffix if font.measure(head + "…" + suffix) <= available else ""
-    budget = max(4, available - font.measure(head + "…" + suffix_fit))
+    budget = max(4, available - font.measure(head + "…"))
     cut = body
     while cut and font.measure(cut) > budget:
         cut = cut[:-1]
-    return f"{head}…{cut.rstrip()}{suffix_fit}"
+    return f"{head}…{cut.rstrip()}"
 
 
 class _ScrollFrame:
@@ -241,7 +240,9 @@ class _DirectoryButton(tk.Frame):
         app.dir_buttons.append(self)
 
     def refresh(self):
-        self.label.configure(text=_ellipsize_for_width(self.label, str(self.path_getter()), padding=8, suffix=""))
+        self.label.configure(
+            text=_ellipsize_for_width(self.label, str(self.path_getter()), padding=8)
+        )
 
 
 class _IdentityList(ttk.Frame):
@@ -445,6 +446,7 @@ class GalleryApp:
         self.edit_mode = False
         self.edit_items: list[dict[str, Any]] = []
         self.edit_record_face: dict[int, int] = {}
+        self.edit_face_by_pair: dict[tuple[str, int], int] = {}
         self.edit_identities: set[str] = set()
         self._normal_queue_items: list[Path] = []
         self._normal_current_index = -1
@@ -590,6 +592,7 @@ class GalleryApp:
         self.canvas.grid(row=3, column=0, sticky="nsew", pady=(0, 2))
         self._bind_photo_canvas(self.canvas)
         self.canvas.bind("<Configure>", lambda _event: self.root.after_idle(self._render_photo))
+        self.root.after_idle(self._focus_photo)
 
         meta = ttk.Frame(center, style="Card.TFrame")
         meta.grid(row=4, column=0, sticky="ew", pady=(1, 2))
@@ -770,7 +773,7 @@ class GalleryApp:
 
     def _refresh_paths_label(self) -> None:
         text = self.paths_var.get()
-        self.paths_label.configure(text=_ellipsize_for_width(self.paths_label, text, padding=30, suffix=""))
+        self.paths_label.configure(text=_ellipsize_for_width(self.paths_label, text, padding=30))
 
     def _log(self, message):
         self.log_lines = (self.log_lines + [f"[{_timestamp()}] {message}"])[-MAX_LOGS:]
@@ -907,12 +910,20 @@ class GalleryApp:
         return "break"
 
     def _key_space(self, event: Any) -> str | None:
-        if self._search_active():
+        if self._search_active() and not self.edit_mode:
             return None
         self._ignore_current()
         return "break"
 
     def _key_enter(self, event: Any) -> str | None:
+        if self.edit_mode:
+            focused = self.root.focus_get()
+            if isinstance(focused, (tk.Text, tk.Entry, ttk.Entry)):
+                return None
+            if isinstance(focused, (tk.Button, ttk.Button)) and focused is not self.assign_btn:
+                return None
+            self._save_edit()
+            return "break"
         focused = self.root.focus_get()
         if isinstance(focused, tk.Text):
             return None
@@ -936,13 +947,16 @@ class GalleryApp:
         return "break"
 
     def _key_delete(self, event: Any) -> str | None:
-        if self._search_active():
+        if self._search_active() and not self.edit_mode:
             return None
         self._delete_selected_crop()
         return "break"
 
     def _key_fullscreen(self, event: Any) -> str | None:
-        self._toggle_fullscreen()
+        if self.fullscreen_window is not None:
+            self._close_fullscreen()
+        else:
+            self._toggle_fullscreen()
         return "break"
 
     def _key_reset_framing(self, event: Any) -> str | None:
@@ -1211,7 +1225,7 @@ class GalleryApp:
                 )
             if match is not None:
                 try:
-                    self.job.unassign(int(match["index"]), delete_crop=False)
+                    self.job.unassign(int(match["index"]), delete_crop=True)
                 except (ValueError, OSError) as error:
                     self._log(f"Falha ao remover crop atribuído: {error}")
                     return False
@@ -1242,6 +1256,24 @@ class GalleryApp:
             for face in list(pending & self.selected_indices) or [max(pending)]:
                 self._remove_crop_from_identity(identity, face)
         elif self._identity_active_records(identity):
+            if self.edit_mode:
+                # Em modo edição o DEL desagrega somente o registro selecionado
+                # no grafo, sem apagar toda a identidade.
+                selected = self._selected_assignment_indices()
+                targets = selected or [int(r["index"]) for r in self._identity_active_records(identity)]
+                for idx in targets:
+                    if self._edit_record_matches_current(idx):
+                        self.job.unassign(idx, delete_crop=True)
+                        self.edit_items = [r for r in self.edit_items if int(r["index"]) != idx]
+                        self.edit_record_face.pop(idx, None)
+                        self.agg_selected.discard(idx)
+                self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
+                self.job.save_manifest()
+                self._refresh_edit_records()
+                self._refresh_assignments()
+                self._refresh_counters()
+                self._show_current()
+                return
             total = len(self._identity_active_records(identity))
             if messagebox.askyesno("Apagar atribuídos",
                                    f"Tem certeza que deseja apagar TODOS os {total} atribuídos de '{identity}'?"):
@@ -1255,11 +1287,14 @@ class GalleryApp:
         if assigned:
             for record in self._identity_active_records(identity):
                 try:
-                    self.job.unassign(int(record["index"]), delete_crop=False)
+                    self.job.unassign(int(record["index"]), delete_crop=True)
                     self._sync_queue(add_paths=[self._source_path_for_record(record)])
                 except (ValueError, OSError) as error:
                     self._log(f"Falha ao desagregar {identity}: {error}")
         self._log(f"Removidos todos os crops {'associados e atribuídos' if assigned else 'associados'} de {identity}")
+        if assigned:
+            self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
+            self.job.save_manifest()
         self._refresh_identities()
         self._refresh_assignments()
         self._refresh_counters()
@@ -1351,6 +1386,7 @@ class GalleryApp:
     # ----------------------------------------------------- Grafo de atribuídos
 
     def _refresh_assignments(self) -> None:
+        self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
         items = self.job.list_assignments(include_unassigned=False) if hasattr(self.job, "list_assignments") else []
         self.assigned_records = items
         query = self.agg_search_var.get().strip()
@@ -1663,6 +1699,7 @@ class GalleryApp:
             self.root.after(POLL_MS, self._drain_events)
 
     def _sync_queue(self, add_paths=()):
+        self.job._update_stats()
         files, lists = self._lists()
         for path in [p for p in self.faces_by_path if p not in files]:
             self.faces_by_path.pop(path)
@@ -1815,11 +1852,11 @@ class GalleryApp:
         assert self.current_image is not None and self.current_path is not None
         if self.edit_mode:
             matched = {
-                self.edit_record_face[int(item["index"])]
+                self.edit_record_face.get(int(item["index"]), self.edit_face_by_pair.get(self._source_key(item)))
                 for item in self.edit_items
-                if int(item["index"]) in self.edit_record_face
-                and self._source_path_for_record(item) == self.current_path
+                if self._source_path_for_record(item) == self.current_path
             }
+            matched.discard(None)
             if matched:
                 self.selected_indices = set(matched)
         self._render_photo()
@@ -2048,6 +2085,11 @@ class GalleryApp:
         self.fullscreen_window = None
         self.fullscreen_canvas = None
         self._render_photo()
+        try:
+            self.root.after_idle(self.root.focus_force)
+            self.root.after_idle(self._focus_photo)
+        except tk.TclError:
+            pass
 
     def _prev_photo(self) -> None:
         if self.current_index > 0:
@@ -2218,6 +2260,7 @@ class GalleryApp:
             self._log(f"{identity}: {len(saved)} recorte(s) gravado(s) de {len(faces)} selecionado(s)")
         self.staged.clear()
         self._crop_user_selected = False
+        self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
         if blocked:
             messagebox.showwarning("Associação bloqueada", "\n".join(blocked))
         self._refresh_identities()
@@ -2249,10 +2292,11 @@ class GalleryApp:
         # Ignora somente o(s) rosto(s) selecionado(s); mantém a agregação como estava,
         # inclusive no modo edição.
         candidates = [i for i in sorted(self.selected_indices) if 0 <= i < len(self.current_faces)]
-        candidates = self._pending_valid_indices(candidates)
-        if not candidates:
-            remaining = self._pending_valid_indices(self._ordered_face_indices())
-            candidates = remaining[:1]
+        if not self.edit_mode:
+            candidates = self._pending_valid_indices(candidates)
+            if not candidates:
+                remaining = self._pending_valid_indices(self._ordered_face_indices())
+                candidates = remaining[:1]
         if not candidates:
             return
         faces = [self.current_faces[i] for i in candidates]
@@ -2283,6 +2327,7 @@ class GalleryApp:
     def _advance_after_action(self):
         self._sync_resolved_face_indices()
         self._sync_queue()
+        self._sync_resolved_face_indices()
         self._show_current()
         self._refresh_counters()
 
@@ -2324,6 +2369,7 @@ class GalleryApp:
 
         edit_queue: list[Path] = []
         self.edit_record_face.clear()
+        self.edit_face_by_pair.clear()
         for item in items:
             source = self._source_path_for_record(item)
             faces = self.faces_by_path.get(source)
@@ -2342,7 +2388,10 @@ class GalleryApp:
                     "Desagregue e reagrague manualmente.",
                 )
                 return
+            # Um mesmo registro pode aparecer em mais de uma identidade
+            # (mesmo source_path + face_index); anatomy_chave é (source_path, face_index).
             self.edit_record_face[int(item["index"])] = face_idx
+            self.edit_face_by_pair[(str(item.get("source_path", "")), int(item.get("face_index", -1)))] = face_idx
             if source not in edit_queue:
                 edit_queue.append(source)
 
@@ -2364,32 +2413,72 @@ class GalleryApp:
         self._log(f"Modo edição aberto para {len(items)} item(ns): {', '.join(sorted(self.edit_identities))}")
 
     def _save_edit(self):
+        """Grava cada registro selecionado 1:1 com seu rosto e identidade-alvo.
+
+        Pares ``(record_index, face)`` são montados por identidade-alvo, sem
+        coletar índices de outros rostos ou de outras identidades do mesmo
+        ``source_path``. Um mesmo rosto em duas identidades gera dois planos
+        independentes, um por registro ativo.
+        """
         from src.gallery_builder import normalize_identity
+
         here = [r for r in self.edit_items if self._source_path_for_record(r) == self.current_path]
-        plan = {}
+        by_key: dict[int, dict[str, Any]] = {int(r["index"]): r for r in self.job.list_assignments(include_unassigned=False)}
+        plan: dict[str, list[tuple[int, int]]] = {}
+        missing: list[int] = []
         for record in here:
-            face = self.edit_record_face.get(int(record["index"]))
-            if face is None:
+            record_index = int(record["index"])
+            face = self.edit_face_by_pair.get(
+                (str(record.get("source_path", "")), int(record.get("face_index", -1))),
+                self.edit_record_face.get(record_index),
+            )
+            if face is None or not (0 <= face < len(self.current_faces)):
+                missing.append(record_index)
                 continue
             staged = next((name for name, faces in self.staged.items() if face in faces), None)
             name = staged or self._chosen_identity() or str(record.get("identity", ""))
-            plan.setdefault(name, []).append((self._source_key(record), face))
+            # Confere que o registro ainda está ativo e corresponde ao mesmo par.
+            current = by_key.get(record_index)
+            if current is None or int(current.get("face_index", -1)) != int(record.get("face_index", -1)):
+                missing.append(record_index)
+                continue
+            plan.setdefault(name, []).append((record_index, face))
+
+        if missing:
+            self._log(f"Erro ao salvar edição: {len(missing)} registro(s) não localizados no manifesto ativo")
+            messagebox.showerror(
+                "Erro ao salvar edição",
+                "Não foi possível localizar os registros e os rostos correspondentes. "
+                "Reabra a edição antes de salvar.",
+            )
+            return
+
+        completed_by_source: dict[str, set[int]] = {}
+        for record in here:
+            completed_by_source.setdefault(str(record.get("source_path", "")), set()).add(int(record["index"]))
+        resolved_indices: set[int] = set()
         for name, pairs in plan.items():
-            keys = {key for key, _face in pairs}
-            # os índices podem mudar após cada gravação: consulta de novo
-            ids = [int(r["index"]) for r in self.job.list_assignments(include_unassigned=False)
-                   if self._source_key(r) in keys]
+            identity = normalize_identity(name)
+            ids = [record_index for record_index, _face in pairs]
+            faces = [self.current_faces[face] for _record_index, face in pairs]
             try:
-                identity = normalize_identity(name)
-                self.job.reassign(ids, identity, [self.current_faces[face] for _key, face in pairs])
+                self.job.reassign(ids, identity, faces)
             except (ValueError, OSError, cv2.error) as error:
                 self._log(f"Erro ao salvar edição: {error}")
                 messagebox.showerror("Erro ao salvar edição", str(error))
                 continue
-            self.edit_done |= keys
+            resolved_indices.update(ids)
             self.pending_identities.discard(identity)
             self._log(f"Resolvido: {len(ids)} item(ns) -> {identity}")
         self.staged.clear()
+        if not plan:
+            self._log("Nenhuma alteração pendente para salvar")
+            return
+        self.edit_done |= {
+            source for source, indices in completed_by_source.items()
+            if indices <= resolved_indices
+        }
+        self.edit_resolved_indices.update(resolved_indices)
         self._refresh_edit_records()
         if not self.edit_items:
             self._log("Todos os selecionados foram resolvidos")
@@ -2406,6 +2495,8 @@ class GalleryApp:
             return
         self.edit_mode = False
         self.edit_items, self.edit_record_face = [], {}
+        self.edit_resolved_indices.clear()
+        self.edit_face_by_pair.clear()
         self.edit_identities.clear()
         self.agg_selected.clear()
         self.staged.clear()
@@ -2431,7 +2522,7 @@ class GalleryApp:
         returned: list[Path] = []
         for idx in indices:
             try:
-                record = self.job.unassign(idx, delete_crop=False)
+                record = self.job.unassign(idx, delete_crop=True)
                 returned.append(self._source_path_for_record(record))
                 done += 1
             except (ValueError, OSError) as error:
@@ -2440,7 +2531,10 @@ class GalleryApp:
         self.agg_selected.clear()
         if self.edit_mode:
             self._exit_edit_mode()
+        self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
+        self.job.save_manifest()
         self._sync_queue(add_paths=returned)
+        self._refresh_edit_records()
         self._refresh_assignments()
         self._refresh_counters()
         self._refresh_identities()
@@ -2768,6 +2862,12 @@ class GalleryApp:
             messagebox.showinfo("Geração em andamento", "Aguarde a geração das galerias terminar.")
             return
         self._close_fullscreen()
+        try:
+            self.root.unbind_all("<F11>")
+            self.root.unbind_all("<Escape>")
+            self.root.unbind_all("<Delete>")
+        except tk.TclError:
+            pass
         self.stop_event.set()
         if self.worker and self.worker.is_alive():
             self.worker.join(timeout=2.0)
@@ -2779,6 +2879,7 @@ class GalleryApp:
     def _build_extras(self):
         self.list_mode, self.viewing = "with_face", None
         self.edit_done, self.edit_total, self.prev_list = set(), 0, "with_face"
+        self.edit_resolved_indices: set[int] = set()
         self._graph_sig = self._edit_shown = None
         self.log_lines = []
         self.cancel_edit_btn.configure(command=self._cancel_edit)
@@ -2930,6 +3031,7 @@ class GalleryApp:
         if path not in self.queue_items:
             return
         self.current_index = self.queue_items.index(path)
+        self._sync_resolved_face_indices()
         self._show_current()
         face = int(record.get("face_index", -1))
         if 0 <= face < len(self.current_faces):
@@ -2945,7 +3047,7 @@ class GalleryApp:
             groups = {name: rows for name, rows in groups.items() if rows}
         highlight = self.current_path if self.edit_mode or self.list_mode in ("assigned", "editing") else None
         signature = repr((groups, self.agg_expanded, self.staged, self.edit_mode, self.edit_done,
-                          self.edit_record_face, highlight, self.viewing))
+                          self.edit_record_face, self.edit_face_by_pair, highlight, self.viewing))
         if signature == self._graph_sig:
             self._update_action_button()
             return
@@ -2995,19 +3097,25 @@ class GalleryApp:
         self.assign_btn.configure(command=self._confirm)
         if self.edit_mode:
             text = "Salvar edição (Enter)"
+            state = "normal" if self.current_path else "disabled"
         elif self._toggles_selection():
             ids = self._current_record_ids()
             marked = bool(ids) and ids <= self.agg_selected
             text = ("Deselecionar" if marked else "Selecionar") + " para editar (Enter)"
             state = "normal" if ids else "disabled"
+        elif self.list_mode == "ignored_faces":
+            text = "Confirmar identidade (Enter)"
+            state = "normal" if self.current_path and self.selected_indices else "disabled"
         else:
             text = "Confirmar identidade (Enter)"
+            state = "normal" if self.current_path and (self.selected_indices or self.staged) else "disabled"
         self.assign_btn.configure(text=text, state=state)
 
     def _start_edit_mode(self):
         if self.edit_mode:
             return
         self.edit_done, self.edit_total = set(), len(self.agg_selected)
+        self.edit_resolved_indices.clear()
         self.prev_list, self._edit_shown, self.viewing = self.list_mode, None, None
         self._start_edit_mode_full()
         if self.edit_mode:
@@ -3017,11 +3125,20 @@ class GalleryApp:
             self._refresh_counters()
 
     def _refresh_edit_records(self):
-        old = {self._source_key(r): self.edit_record_face.get(int(r["index"])) for r in self.edit_items}
+        # Os índices originais permanecem estáveis no manifesto append-only;
+        # apenas os registros ainda ativos pertencem à fila de edição.
+        old = {
+            int(r["index"]): self.edit_record_face.get(int(r["index"]))
+            for r in self.edit_items
+        }
+        self.job._sync_source_statuses(set(self.job._manifest.get("status", {})))
         self.assigned_records = self.job.list_assignments(include_unassigned=False)
-        self.edit_items = [r for r in self.assigned_records
-                           if self._source_key(r) in old and self._source_key(r) not in self.edit_done]
-        self.edit_record_face = {int(r["index"]): old[self._source_key(r)] for r in self.edit_items}
+        self.edit_items = [
+            r for r in self.assigned_records
+            if int(r["index"]) in old and int(r["index"]) not in self.edit_resolved_indices
+        ]
+        self.edit_record_face = {int(r["index"]): old[int(r["index"])] for r in self.edit_items}
+        self.edit_face_by_pair = {self._source_key(r): old[int(r["index"])] for r in self.edit_items}
         self.agg_selected = set(self.edit_record_face)
 
     def _cancel_edit(self):

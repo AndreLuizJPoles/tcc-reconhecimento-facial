@@ -17,6 +17,7 @@ o que permite retomar uma execução sem reprocessar imagens já vistas.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -284,14 +285,28 @@ class GalleryJob:
         if self.log_callback is not None:
             self.log_callback(line)
 
+    def _is_output_path(self, path: Path) -> bool:
+        """Indica se o arquivo está dentro de ``output_dir`` (crops gravados)."""
+        try:
+            path.resolve().relative_to(self.output_dir.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
     def list_input_images(self) -> list[Path]:
-        """Lista imagens de entrada recursivamente, ordenadas, por extensão."""
+        """Lista imagens de entrada recursivamente, ordenadas, por extensão.
+
+        Arquivos dentro de ``output_dir`` são ignorados quando a pasta de saída
+        está dentro da de entrada, para que crops gravados não virem entradas.
+        """
         if not self.input_dir.is_dir():
             raise ValueError(f"A pasta de entrada não existe: {self.input_dir}")
         return sorted(
             path
             for path in self.input_dir.rglob("*")
-            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+            if path.is_file()
+            and path.suffix.lower() in IMAGE_SUFFIXES
+            and not self._is_output_path(path)
         )
 
     def iter_new_images(self) -> Iterator[Path]:
@@ -371,11 +386,17 @@ class GalleryJob:
             )
         return results
 
-    def _update_stats(self) -> None:
+    def _update_stats(self, *, input_files: Sequence[Path] | None = None) -> None:
         """Atualiza contadores derivados do manifesto."""
         stats = self._manifest["stats"]
         entries = list(self._manifest["status"].values())
-        stats["total"] = len(self.list_input_images()) if self.input_dir.is_dir() else len(entries)
+        if input_files is not None:
+            stats["total"] = len(input_files)
+        else:
+            try:
+                stats["total"] = len(self.list_input_images())
+            except (OSError, ValueError):
+                stats["total"] = len(entries)
         stats["processed"] = sum(1 for item in entries if item.get("status") in _STATUS_ORDER)
         stats["with_face"] = sum(1 for item in entries if item.get("n_faces", 0) > 0)
         stats["no_face"] = sum(1 for item in entries if item.get("status") == "no_face")
@@ -614,70 +635,179 @@ class GalleryJob:
         weights_sha = self.weights_sha256
         timestamp = datetime.now().isoformat(timespec="seconds")
 
+        # Validação completa antes de qualquer gravação: nunca deixa SHA antigo
+        # órfão nem sobrescreve índice se um crop divergente for passado.
         planned: list[tuple[int, dict[str, Any], str, bytes, DetectedFace]] = []
         for idx, face in zip(assignment_indices, faces):
             if idx < 0 or idx >= len(assignments):
                 raise ValueError("Registro de associação inválido.")
             record = assignments[idx]
-            if not isinstance(record, dict) or record.get("unassigned_at"):
+            if not isinstance(record, dict) or record.get("unassigned_at") or record.get("superseded_at") or record.get("crop_deleted_at"):
                 raise ValueError("Registro de associação inválido ou já desatribuído.")
+            if str(record.get("identity", "")) != normalized and record.get("saved_path"):
+                self._validated_crop_path(Path(str(record["saved_path"])))
             ok, encoded = cv2.imencode(
                 ".jpg", face.aligned, [int(cv2.IMWRITE_JPEG_QUALITY), 95]
             )
             if not ok:
                 raise ValueError("Falha ao codificar o recorte em JPEG.")
             crop_sha = _sha256_bytes(encoded.tobytes())
-            owner = sha_index.get(crop_sha)
-            if owner is not None and owner != normalized and owner != record.get("identity"):
+            recorded_sha = str(record.get("sha256", ""))
+            if recorded_sha and crop_sha != recorded_sha:
+                # A mesma face pode ter recortes com cores/bordas diferentes
+                # entre identidades; a correspondência é pelo par
+                # (source_path, face_index) e não pelo SHA-256 do crop gravado.
+                if (
+                    str(record.get("source_path", "")) != self._relative_key(face.source_path)
+                    or int(record.get("face_index", -1)) != int(face.face_index)
+                ):
+                    raise ValueError(
+                        f"O recorte selecionado não corresponde ao registro #{idx} "
+                        f"(sha256 esperado={recorded_sha}, recebido={crop_sha}). "
+                        "Reabra a imagem de origem antes de editar."
+                    )
+            planned.append((idx, record, crop_sha, encoded.tobytes(), face))
+
+        # Valida colisões contra registros ativos que permanecerão fora do lote.
+        moving = {idx for idx, *_ in planned}
+        for _idx, _record, crop_sha, _encoded, _face in planned:
+            conflicting = next(
+                (
+                    other
+                    for other_idx, other in enumerate(assignments)
+                    if other_idx not in moving
+                    and isinstance(other, dict)
+                    and not other.get("unassigned_at")
+                    and not other.get("superseded_at")
+                    and not other.get("crop_deleted_at")
+                    and str(other.get("sha256", "")) == crop_sha
+                    and str(other.get("identity", "")) != normalized
+                ),
+                None,
+            )
+            if conflicting is not None:
+                owner = str(conflicting.get("identity", ""))
                 raise ValueError(
                     f"Recorte duplicado (sha256={crop_sha}): já pertence à "
                     f"identidade '{owner}' e não pode ser associado a '{normalized}'."
                 )
-            planned.append((idx, record, crop_sha, encoded.tobytes(), face))
+
+        # Reserva um único crop por SHA na identidade-alvo. Arquivos novos são
+        # gravados antes de alterar o manifesto ou apagar os arquivos antigos.
+        target_by_sha: dict[str, dict[str, Any] | Path] = {}
+        for idx, record in enumerate(assignments):
+            if not isinstance(record, dict):
+                continue
+            if idx in moving and str(record.get("identity", "")) != normalized:
+                continue
+            if (
+                not record.get("unassigned_at")
+                and not record.get("superseded_at")
+                and not record.get("crop_deleted_at")
+                and str(record.get("identity", "")) == normalized
+                and record.get("saved_path")
+            ):
+                target_by_sha.setdefault(str(record.get("sha256", "")), record)
+
+        planned_paths: dict[int, Path | None] = {}
+        writes: list[tuple[Path, bytes]] = []
+        for idx, record, crop_sha, encoded_bytes, _face in planned:
+            if str(record.get("identity", "")) == normalized:
+                planned_paths[idx] = None
+                continue
+            existing_target = target_by_sha.get(crop_sha)
+            if existing_target is not None:
+                planned_paths[idx] = None
+                continue
+            path = self._validated_crop_path(self.next_available_path(normalized))
+            target_by_sha[crop_sha] = path
+            planned_paths[idx] = path
+            writes.append((path, encoded_bytes))
+
+        attempted: list[Path] = []
+        try:
+            for path, encoded_bytes in writes:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as handle:
+                    attempted.append(path)
+                    handle.write(encoded_bytes)
+        except Exception:
+            for path in attempted:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._prune_empty_identity_dir(normalized)
+            raise
 
         saved: list[Path] = []
-        for idx, record, crop_sha, encoded_bytes, face in planned:
-            old_identity = str(record.get("identity", ""))
-            record["edited_at"] = timestamp
-            record["edited_by"] = CONFIRMER
-            if old_identity == normalized:
-                record["edit_reason"] = "revisado sem troca de identidade"
-                continue
-            still_used = any(
-                other_idx != idx
-                and isinstance(other, dict)
-                and not other.get("unassigned_at")
-                and other.get("identity") == old_identity
-                and other.get("sha256") == crop_sha
-                for other_idx, other in enumerate(assignments)
-            )
-            if not still_used and sha_index.get(crop_sha) == old_identity:
-                sha_index.pop(crop_sha, None)
-            path = self.next_available_path(normalized)
-            with path.open("xb") as handle:
-                handle.write(encoded_bytes)
-            sha_index[crop_sha] = normalized
-            record["edit_reason"] = "reatribuído pelo operador local"
-            record["moved_to"] = normalized
-            record["superseded_at"] = timestamp
-            new_record = self._assignment_record(
-                source_path=self._relative_key(face.source_path),
-                crop_sha256=crop_sha,
-                identity=normalized,
-                face=face,
-                timestamp=timestamp,
-                weights_sha=weights_sha,
-                skip_reason=None,
-                saved_path=path,
-            )
-            new_record["edit_of"] = idx
-            assignments.append(new_record)
-            saved.append(path)
+        old_paths: set[Path] = set()
+        old_shas: set[str] = set()
+        manifest_before = copy.deepcopy(self._manifest)
+        try:
+            for idx, record, crop_sha, _encoded_bytes, face in planned:
+                old_identity = str(record.get("identity", ""))
+                old_saved = record.get("saved_path")
+                record["edited_at"] = timestamp
+                record["edited_by"] = CONFIRMER
+                if old_identity == normalized:
+                    record["edit_reason"] = "revisado sem troca de identidade"
+                    continue
 
-        self._remember_identity(normalized)
-        self._check_identity_collisions()
-        self._update_stats()
-        self.save_manifest()
+                record["edit_reason"] = "reatribuído pelo operador local"
+                record["moved_to"] = normalized
+                record["superseded_at"] = timestamp
+                record["edit_of"] = idx
+                if old_saved:
+                    old_paths.add(self._validated_crop_path(Path(str(old_saved))))
+                old_sha = str(record.get("sha256", ""))
+                if old_sha:
+                    old_shas.add(old_sha)
+
+                path = planned_paths[idx]
+                sha_index[crop_sha] = normalized
+                if path is None:
+                    continue
+                new_record = self._assignment_record(
+                    source_path=self._relative_key(face.source_path),
+                    crop_sha256=crop_sha,
+                    identity=normalized,
+                    face=face,
+                    timestamp=timestamp,
+                    weights_sha=weights_sha,
+                    skip_reason=None,
+                    saved_path=path,
+                )
+                new_record["edit_of"] = idx
+                assignments.append(new_record)
+                saved.append(path)
+
+            for old_sha in old_shas:
+                if self._is_unused_sha(old_sha):
+                    sha_index.pop(old_sha, None)
+            self._sync_source_statuses({self._relative_key(face.source_path) for *_, face in planned})
+            self._remember_identity(normalized)
+            self._check_identity_collisions()
+            self._update_stats()
+            self.save_manifest()
+        except Exception:
+            self._manifest.clear()
+            self._manifest.update(manifest_before)
+            for path in attempted:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._prune_empty_identity_dir(normalized)
+            raise
+
+        for old_path in old_paths:
+            if self._is_unused_crop(old_path):
+                self._delete_crop_file(old_path)
+        for old_identity in {str(record.get("identity", "")) for _i, record, *_ in planned}:
+            if old_identity:
+                self._prune_empty_identity_dir(old_identity)
+                self._prune_orphan_files(old_identity)
         return saved
 
     @staticmethod
@@ -714,7 +844,7 @@ class GalleryJob:
         """Índices de rosto já associados a alguma identidade na imagem de origem."""
         result: set[int] = set()
         for record in self._manifest.get("assignments", []):
-            if not isinstance(record, dict) or record.get("unassigned_at") or record.get("superseded_at"):
+            if not isinstance(record, dict) or record.get("unassigned_at") or record.get("superseded_at") or record.get("crop_deleted_at"):
                 continue
             if str(record.get("source_path", "")) == source_key:
                 result.add(int(record.get("face_index", -1)))
@@ -752,7 +882,10 @@ class GalleryJob:
                 for index in entry.get("ignored_faces", [])
                 if int(index) not in assigned
             } | (requested - assigned)
-            entry["ignored_faces"] = sorted(ignored)
+            if ignored:
+                entry["ignored_faces"] = sorted(ignored)
+            else:
+                entry.pop("ignored_faces", None)
             entry["timestamp"] = timestamp
             n_faces = int(entry.get("n_faces", 0))
             if n_faces > 0 and self._resolved_face_count(entry, key) >= n_faces:
@@ -840,7 +973,7 @@ class GalleryJob:
         for index, record in enumerate(self._manifest.get("assignments", [])):
             if not isinstance(record, dict):
                 continue
-            if not include_unassigned and (record.get("unassigned_at") or record.get("superseded_at")):
+            if not include_unassigned and (record.get("unassigned_at") or record.get("superseded_at") or record.get("crop_deleted_at")):
                 continue
             item = dict(record)
             item["index"] = index
@@ -849,12 +982,169 @@ class GalleryJob:
             items.append(item)
         return items
 
-    def unassign(self, assignment_index: int, *, delete_crop: bool = False) -> dict[str, Any]:
-        """Remove a associação foto-identidade, mantendo rastreabilidade no manifesto.
+    def _active_assignments(self) -> list[dict[str, Any]]:
+        return [
+            record
+            for record in self._manifest.get("assignments", [])
+            if isinstance(record, dict)
+            and not record.get("unassigned_at")
+            and not record.get("superseded_at")
+            and not record.get("crop_deleted_at")
+        ]
 
-        Não apaga o registro: marca como desatribuído. Remove o SHA-256 do índice
-        para permitir reatribuição futura do mesmo recorte. Opcionalmente exclui
-        o arquivo de crop gravado.
+    def _is_unused_crop(self, path: Path, *, exclude_index: int = -1) -> bool:
+        """Verifica se nenhum outro registro ativo aponta para o mesmo arquivo."""
+        try:
+            target = path.resolve()
+        except OSError:
+            return False
+        for idx, record in enumerate(self._manifest.get("assignments", [])):
+            if idx == exclude_index or not isinstance(record, dict):
+                continue
+            if record.get("unassigned_at") or record.get("superseded_at") or record.get("crop_deleted_at"):
+                continue
+            saved = record.get("saved_path")
+            if saved:
+                try:
+                    if Path(str(saved)).resolve() == target:
+                        return False
+                except OSError:
+                    pass
+        return True
+
+    def _is_unused_sha(self, crop_sha: str, *, exclude_index: int = -1) -> bool:
+        """Verifica se nenhum outro registro ativo usa o mesmo SHA-256."""
+        for idx, record in enumerate(self._manifest.get("assignments", [])):
+            if idx == exclude_index or not isinstance(record, dict):
+                continue
+            if record.get("unassigned_at") or record.get("superseded_at") or record.get("crop_deleted_at"):
+                continue
+            if str(record.get("sha256", "")) == crop_sha:
+                return False
+        return True
+
+    def _validated_crop_path(self, path: Path) -> Path:
+        """Resolve caminho de crop e impede operações fora da pasta de saída."""
+        try:
+            resolved = path.resolve()
+            relative = resolved.relative_to(self.output_dir.resolve())
+        except (OSError, ValueError) as error:
+            raise ValueError(f"O caminho do crop está fora da pasta de saída: {path}") from error
+        if not relative.parts:
+            raise ValueError(f"O caminho do crop está fora da pasta de saída: {path}")
+        return resolved
+
+    def _delete_crop_file(self, path: Path) -> bool:
+        """Apaga um arquivo de crop e remove a pasta de identidade se ficar vazia."""
+        path = self._validated_crop_path(path)
+        deleted = False
+        if path.is_file():
+            try:
+                path.unlink()
+                deleted = True
+            except OSError as error:
+                self._log(f"FALHA_AO_APAGAR_CROP {path}: {error}")
+        parent = path.parent
+        if parent != self.output_dir.resolve() and self._within_output(parent):
+            self._prune_empty_identity_dir(parent.name)
+        return deleted
+
+    def _within_output(self, path: Path) -> bool:
+        try:
+            path.resolve().relative_to(self.output_dir.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _prune_empty_identity_dir(self, identity: str) -> None:
+        """Remove <output>/<identity> quando não houver mais arquivos dentro."""
+        folder = self.output_dir / normalize_identity(identity)
+        if not folder.is_dir() or not self._within_output(folder):
+            return
+        try:
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        except OSError:
+            pass
+
+    def _prune_orphan_files(self, identity: str) -> int:
+        """Apaga imagens em <output>/<identity> sem registro ativo correspondente."""
+        folder = self.output_dir / normalize_identity(identity)
+        if not folder.is_dir() or not self._within_output(folder):
+            return 0
+        active_paths = {
+            Path(str(record["saved_path"])).resolve()
+            for record in self._active_assignments()
+            if record.get("saved_path")
+        }
+        removed = 0
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            try:
+                if path.resolve() in active_paths:
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError as error:
+                self._log(f"FALHA_AO_LIMPAR_ORFAO {path}: {error}")
+        if removed:
+            self._log(f"CLEANUP_ORFAOS {folder.name}: {removed} arquivo(s) sem registro ativo removido(s)")
+        for child in sorted(folder.rglob("*"), reverse=True):
+            if child.is_dir() and self._within_output(child):
+                try:
+                    child.rmdir()
+                except OSError:
+                    pass
+        self._prune_empty_identity_dir(identity)
+        return removed
+
+    def _sync_source_statuses(self, source_keys: set[str]) -> None:
+        """Recalcula ``assigned``/``identities``/``status`` das imagens de origem.
+
+        ``assigned`` conta pares distintos ``(source_path, face_index)`` ativos:
+        um mesmo rosto pode ter crops em mais de uma identidade, mas é um único
+        rosto resolvido na imagem de origem.
+        """
+        active = self._active_assignments()
+        statuses = self._manifest.setdefault("status", {})
+        for source_key in source_keys:
+            active_for_source = [
+                other for other in active
+                if str(other.get("source_path", "")) == source_key
+            ]
+            assigned_faces = {int(other.get("face_index", -1)) for other in active_for_source}
+            entry = statuses.setdefault(source_key, {"status": "detected"})
+            entry["assigned"] = len(assigned_faces)
+            entry["identities"] = sorted({str(other.get("identity", "")) for other in active_for_source})
+            ignored_clean = {
+                int(i) for i in entry.get("ignored_faces", []) if int(i) not in assigned_faces
+            }
+            if ignored_clean:
+                entry["ignored_faces"] = sorted(ignored_clean)
+            else:
+                entry.pop("ignored_faces", None)
+            n_faces = int(entry.get("n_faces", 0))
+            resolved = self._resolved_face_count(entry, source_key)
+            if n_faces > 0 and resolved >= n_faces:
+                assigned_indices = self._assigned_face_indices(source_key)
+                ignored = set(int(i) for i in entry.get("ignored_faces", []))
+                if ignored and not assigned_indices:
+                    entry["status"] = "ignored"
+                    entry["skip_reason"] = "ignorado pelo operador local"
+                elif assigned_indices or ignored:
+                    entry["status"] = "assigned"
+                    entry.pop("skip_reason", None)
+            else:
+                entry["status"] = "detected"
+                entry.pop("skip_reason", None)
+
+    def unassign(self, assignment_index: int, *, delete_crop: bool = True) -> dict[str, Any]:
+        """Desagrega uma associação e remove o crop físico sem deixar resíduo.
+
+        Mantém o registro histórico no manifesto (``unassigned_at``,
+        ``crop_deleted_at``) e devolve a imagem à revisão. Nunca apaga arquivo
+        compartilhado por outro registro ativo.
         """
         assignments = self._manifest.setdefault("assignments", [])
         if assignment_index < 0 or assignment_index >= len(assignments):
@@ -862,64 +1152,46 @@ class GalleryJob:
         record = assignments[assignment_index]
         if not isinstance(record, dict):
             raise ValueError("Registro de associação inválido.")
-        if record.get("unassigned_at"):
+        if record.get("unassigned_at") or record.get("crop_deleted_at"):
             raise ValueError("Esta associação já foi desagregada.")
 
         identity = str(record.get("identity", ""))
         crop_sha = str(record.get("sha256", ""))
         source_key = str(record.get("source_path", ""))
         saved_path = record.get("saved_path")
+        crop_path = (
+            self._validated_crop_path(Path(str(saved_path)))
+            if delete_crop and saved_path
+            else None
+        )
         timestamp = datetime.now().isoformat(timespec="seconds")
 
         sha_index: dict[str, str] = self._manifest.setdefault("sha256_index", {})
-        if crop_sha and sha_index.get(crop_sha) == identity:
-            # Só remove se nenhum outro registro ativo da mesma identidade usa este SHA.
-            still_used = any(
-                i != assignment_index
-                and isinstance(other, dict)
-                and not other.get("unassigned_at")
-                and other.get("sha256") == crop_sha
-                and other.get("identity") == identity
-                for i, other in enumerate(assignments)
-            )
-            if not still_used:
-                del sha_index[crop_sha]
-
-        crop_deleted = False
-        if delete_crop and saved_path:
-            path = Path(str(saved_path))
-            if path.is_file():
-                path.unlink()
-                crop_deleted = True
-
         record["unassigned_at"] = timestamp
         record["unassigned_by"] = CONFIRMER
         record["unassign_reason"] = "desatribuído pelo operador local"
-        if crop_deleted:
-            record["crop_deleted_at"] = timestamp
-            record["crop_deleted_by"] = CONFIRMER
 
-        # Atualiza contagem por imagem de origem e devolve a imagem à revisão
-        # como se o vínculo tivesse sido removido totalmente (novo item pendente).
-        status_entry = self._manifest.setdefault("status", {}).setdefault(source_key, {"status": "detected"})
-        active_for_source = [
-            other for other in assignments
-            if isinstance(other, dict)
-            and not other.get("unassigned_at")
-            and not other.get("superseded_at")
-            and str(other.get("source_path", "")) == source_key
-        ]
-        status_entry["assigned"] = len(active_for_source)
-        status_entry["identities"] = sorted({str(other.get("identity", "")) for other in active_for_source})
-        n_faces = int(status_entry.get("n_faces", 0))
-        resolved = self._resolved_face_count(status_entry, source_key)
-        if status_entry.get("status") in ("assigned", "ignored") or (n_faces > 0 and resolved < n_faces):
-            status_entry["status"] = "detected"
-            status_entry.pop("skip_reason", None)
-            # Se nenhum rosto ficou atribuído, libera também os ignorados para
-            # que todos os crops voltem a estar disponíveis como um novo item.
-            if not active_for_source:
-                status_entry.pop("ignored_faces", None)
+        crop_deleted = False
+        if crop_path is not None and self._is_unused_crop(crop_path, exclude_index=assignment_index):
+            crop_deleted = self._delete_crop_file(crop_path)
+            if crop_deleted:
+                record["crop_deleted_at"] = timestamp
+                record["crop_deleted_by"] = CONFIRMER
+                record["crop_deleted_reason"] = "desagregado pelo operador local"
+        if crop_sha and self._is_unused_sha(crop_sha, exclude_index=assignment_index):
+            sha_index.pop(crop_sha, None)
+
+        if identity:
+            self._prune_empty_identity_dir(identity)
+            self._prune_orphan_files(identity)
+        self._sync_source_statuses({source_key})
+        if not self._assigned_face_indices(source_key):
+            entry = self._manifest.get("status", {}).get(source_key)
+            if isinstance(entry, dict):
+                entry.pop("ignored_faces", None)
+                entry.pop("skip_reason", None)
+                if int(entry.get("n_faces", 0)) > 0:
+                    entry["status"] = "detected"
         self._log(
             f"{'DESASSIGNED+DELETED_CROP' if crop_deleted else 'DESASSIGNED'} "
             f"{source_key} <- {identity} (sha256={crop_sha}); imagem devolvida à revisão"
@@ -929,9 +1201,9 @@ class GalleryJob:
         return dict(record)
 
     def remove_identity(self, identity: str) -> None:
-        """Remove uma identidade sem crops associados/atribuídos ativos.
+        """Remove uma identidade sem crops ativos, limpando pastas e órfãos.
 
-        Não apaga pastas com arquivos nem registros históricos do manifesto.
+        Não apaga registros históricos do manifesto.
         """
         normalized = normalize_identity(identity)
         active = [
@@ -946,16 +1218,29 @@ class GalleryJob:
                 f"A identidade '{normalized}' ainda possui {len(active)} crop(s) "
                 "associado(s)/atribuído(s). Remova os crops antes de excluir a identidade."
             )
-        identities = [str(item) for item in self._manifest.get("identities", [])]
-        self._manifest["identities"] = [
-            item for item in identities if identity_key(item) != identity_key(normalized)
-        ]
         folder = self.output_dir / normalized
-        if folder.is_dir() and not any(folder.iterdir()):
+        if folder.is_dir() and self._within_output(folder):
+            for path in sorted(folder.rglob("*")):
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+                    try:
+                        path.unlink()
+                    except OSError as error:
+                        self._log(f"FALHA_AO_LIMPAR_IDENTIDADE {path}: {error}")
+            for child in sorted(folder.rglob("*"), reverse=True):
+                if child.is_dir() and self._within_output(child):
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
             try:
                 folder.rmdir()
             except OSError:
                 pass
+        self._sync_source_statuses(set(self._manifest.get("status", {})))
+        identities = [str(item) for item in self._manifest.get("identities", [])]
+        self._manifest["identities"] = [
+            item for item in identities if identity_key(item) != identity_key(normalized)
+        ]
         self._log(f"IDENTITY_REMOVED {normalized} (sem crops associados/atribuídos)")
         self._update_stats()
         self.save_manifest()
@@ -963,18 +1248,25 @@ class GalleryJob:
     def sync_input_files(self) -> list[Path]:
         """Reconcilia o manifesto com os arquivos presentes na pasta de entrada.
 
-        Imagens removidas da pasta saem de ``status`` e dos contadores (sem
-        apagar o histórico de ``assignments``), e imagens novas ficam prontas
-        para detecção pelo watcher.
+        Se a pasta não existe ou não pode ser lida, preserva status e contadores
+        (apenas loga e retorna vazio). Só remove entradas quando a leitura da
+        pasta foi bem-sucedida.
         """
-        files = self.list_input_images() if self.input_dir.is_dir() else []
+        if not self.input_dir.is_dir():
+            self._log(f"SYNC_SKIPPED pasta de entrada indisponível: {self.input_dir}")
+            return []
+        try:
+            files = self.list_input_images()
+        except OSError as error:
+            self._log(f"SYNC_SKIPPED falha ao ler {self.input_dir}: {error}")
+            return []
         present = {self._relative_key(path) for path in files}
         statuses = self._manifest.setdefault("status", {})
         removed = sorted(key for key in statuses if key not in present)
         for key in removed:
             entry = statuses.pop(key)
             self._log(f"REMOVED_FROM_INPUT {key}: arquivo não está mais na pasta (status={entry.get('status')})")
-        self._update_stats()
+        self._update_stats(input_files=files)
         self.save_manifest()
         return files
 
@@ -989,15 +1281,26 @@ class GalleryJob:
         saved_path = record.get("saved_path")
         if not saved_path:
             raise ValueError("Este registro não possui arquivo de crop.")
-        path = Path(str(saved_path))
+        path = self._validated_crop_path(Path(str(saved_path)))
         if not path.is_file():
             raise ValueError("O arquivo de crop já não existe no disco.")
+        if not self._is_unused_crop(path, exclude_index=assignment_index):
+            raise ValueError("O arquivo de crop é compartilhado por outro registro ativo.")
         path.unlink()
         timestamp = datetime.now().isoformat(timespec="seconds")
         record["crop_deleted_at"] = timestamp
         record["crop_deleted_by"] = CONFIRMER
         record["crop_deleted_reason"] = "excluído pelo operador local"
-        self._log(f"CROP_DELETED {record.get('source_path', '')} <- {record.get('identity', '')} ({path.name})")
+        sha_index: dict[str, str] = self._manifest.setdefault("sha256_index", {})
+        crop_sha = str(record.get("sha256", ""))
+        if crop_sha and self._is_unused_sha(crop_sha, exclude_index=assignment_index):
+            sha_index.pop(crop_sha, None)
+        identity = str(record.get("identity", ""))
+        if identity:
+            self._prune_empty_identity_dir(identity)
+        self._sync_source_statuses({str(record.get("source_path", ""))})
+        self._log(f"CROP_DELETED {record.get('source_path', '')} <- {identity} ({path.name})")
+        self._update_stats()
         self.save_manifest()
         return dict(record)
 
