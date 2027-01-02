@@ -25,7 +25,7 @@ Fluxo por imagem:
 2. Alinhamento pelos landmarks
 3. Embedding ArcFace 512-D, normalizado em L2
 
-Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”. Se uma imagem tiver mais de uma face, o CLI exige `--face-index` explícito (não há seleção silenciosa); nas auditorias de fairness a escolha é `--multi-face-policy`, documentada em `tests/fairness_audit/README.MD`.
+Cadastro, identificação e avaliação usam sempre essa face alinhada, não a foto inteira “crua”. Se uma imagem tiver mais de uma face, o CLI exige `--face-index` explícito (não há seleção silenciosa). No AuraFace as detecções saem da maior para a menor área da bbox, então o índice 0 é o maior rosto; nas auditorias de fairness a escolha é `--multi-face-policy`, documentada em `tests/fairness_audit/README.MD`.
 
 ## Interface multi-modelo
 
@@ -51,7 +51,7 @@ download_auraFace_weights.sh  # Linux/macOS
 
 Os scripts baixam `glintr100.onnx` (Hugging Face `fal/AuraFace-v1`) e `face_detection_yunet_2023mar.onnx` (OpenCV Zoo) com `curl -fL`, removem arquivo incompleto e saem com erro se algum download falhar. Sem o `glintr100.onnx`, a factory lança `FileNotFoundError`; o YuNet só é exigido no primeiro `extract` (o `verify` 1:1 usa apenas `embed_aligned`).
 
-Fluxo: YuNet acha a face → 5 landmarks são **reordenados** (o menor x vira o primeiro olho e o primeiro canto da boca) e alinhados ao template ArcFace → recorte 112×112 → ONNX espera RGB em `(x - 127.5) / 127.5`, NCHW → embedding L2. A bbox do YuNet (`[x, y, w, h]`) é convertida no extrator para `[x1, y1, x2, y2]`, que é o contrato de `FaceDetection.bbox` usado pelo desenho e pela galeria. Observação: o `glintr100.onnx` declara saída com batch 1; `embed_aligned` em lote funciona, mas o ONNX Runtime emite um aviso de shape inference.
+Fluxo: YuNet roda em múltiplas escalas (lado maior 640 e original limitado a 1280; escalas que ampliariam a imagem são puladas) → bbox e 5 landmarks voltam para a imagem original → NMS (IoU 0.4) funde duplicatas → faces ordenadas da maior para a menor área → 5 landmarks são **reordenados** (o menor x vira o primeiro olho e o primeiro canto da boca) e alinhados ao template ArcFace na imagem original → recorte 112×112 → ONNX espera RGB em `(x - 127.5) / 127.5`, NCHW → embedding L2. O limiar padrão do `extract` é `0.8`, o mesmo do gerador de galeria. A bbox do YuNet (`[x, y, w, h]`) é convertida no extrator para `[x1, y1, x2, y2]`, que é o contrato de `FaceDetection.bbox` usado pelo desenho e pela galeria. Observação: o `glintr100.onnx` declara saída com batch 1; `embed_aligned` em lote funciona, mas o ONNX Runtime emite um aviso de shape inference.
 
 ### Licenças e o que não misturar
 
@@ -126,7 +126,39 @@ python -m src.main identify --model auraface --image consulta.jpg --index result
 
 Use índices separados por modelo (`gallery.npz` x `gallery_auraface.npz`): os embeddings de ArcFace e AuraFace não podem ser comparados entre si. Threshold padrão do `identify` é `0.5`; para AuraFace o valor provisório sugerido é `0.45`, sempre a recalibrar na validação.
 
+Recortes 112×112 gerados pelo `gallery` já estão alinhados: o `enroll` embute com `embed_aligned`, sem detectar de novo.
+
 Equivalente: `python main.py ...`.
+
+## Gerador de galeria facial (interface Desktop)
+
+Ferramenta **local de organização** para montar a galeria 1:N a partir de uma pasta de fotos, com interface Desktop visual e interativa. **100% offline**: usa apenas o detector YuNet local (`Models/face_detection_yunet_2023mar.onnx`, MIT), sem baixar datasets, imagens ou pesos, e sem campos demográficos (somente o nome da pessoa).
+
+**Não conforme** à ISO/IEC 19795-6:2012 nem à ISO/IEC 19795-10:2024; **não é** relatório público de impacto nem avaliação de fairness. Serve só para revisar detecções e organizar recortes por identidade.
+
+```bash
+python -m src.main gallery --input diretorio_de_exemplo/all --output data/gallery
+```
+
+Cada foto aparece com os retângulos dos rostos detectados e a etiqueta `#N` (`#1..#9`, ordenados por `det_score` decrescente). O fluxo é de **associação por identidade**: nada é salvo automaticamente na detecção. Os recortes associados só são gravados após confirmação humana em **Confirmar identidade** / **Salvar edição** (no modo edição) ou `Enter`, que tem exatamente o mesmo comportamento desses botões. `det_score` mede a confiança da detecção, nunca é prova de identidade.
+
+- **Layout, tema e logs:** tema escuro e **sem scroll vertical na interface**; a imagem se ajusta ao espaço disponível sem quebrar o layout. Os **Logs do processamento** começam recolhidos atrás de uma seta (`▸`/`▾`), e a barra de ações (**Ignorar**, **Confirmar identidade**/**Salvar edição**) permanece visível.
+- **Selecionar Diretório e menu da imagem:** o botão **Selecionar Diretório** aparece tanto na área da imagem detectada quanto em **Atribuídos** (substituindo **Abrir pasta** e **Editar**), exibindo o caminho atual abreviado por elipses. Ele troca a pasta de imagens monitorada pelo watcher **sem fechar a janela**. O botão direito na imagem continua oferecendo ver no diretório, trocar diretório de imagens, tela cheia e enquadramento.
+- **Enquadramento e tela cheia:** `F11` (ou o botão **Tela cheia (F11)**) abre a tela cheia, com `Esc` saindo mesmo em fullscreen. **Duplo clique fora de um rosto detectado** ativa a edição do enquadramento (arraste para mover, roda do mouse ou `+`/`-` para ampliar/reduzir, **Ajustar** ou `Ctrl+0` para restaurar).
+- **Photo Stack e preview:** o **Photo Stack é sempre visível** (não abre ao passar o mouse), em **grade compacta**, com o **preview do recorte alinhado 112×112 à direita** e seus dados (`rank`, `det_score`, `bbox` e associações).
+- **Associação por identidade:** selecione a identidade (clique ou `↑`/`↓`) e pressione `1..9` **da linha superior do teclado** (não do numpad) para associar o crop `#N` daquela imagem à identidade selecionada. Repita com outro número para associar mais crops à mesma identidade (máximo = número de crops da imagem). Também é possível clicar num crop na foto/Photo Stack para associá-lo à identidade já selecionada, ou selecionar crop(s) e clicar em outra identidade para associá-lo nela — assim dá para distribuir rostos diferentes da mesma foto entre identidades distintas. Badges `#N` (atribuído) e `+N` (associado/pendente) aparecem ao lado de cada identidade e no grafo; **clicar no badge remove o crop daquela identidade**.
+- **Remoção (`DEL` e botão direito na identidade):** `DEL` remove o(s) crop(s) selecionado(s) da identidade; se a identidade ficar sem nenhum crop associado/atribuído, pergunta se deseja excluí-la. O botão direito na identidade oferece **Remover todos associados** (só pendentes), **Remover todos crops associados e atribuídos** e **Remover identidade** (quando não há crops).
+- **Seleção para inspeção, Ignorar e navegação:** `Shift+1..9` soma à seleção para inspeção (sem associar). `Espaço` (fora dos campos de texto) ou o botão **Ignorar** ignora **somente o(s) rosto(s) selecionado(s)**, inclusive no modo edição, **mantendo a agregação**. `↑`/`↓` trocam a identidade; `←`/`→` trocam de imagem; digitar na busca filtra identidades existentes.
+- **Nova identidade em um campo:** basta digitar `thiago souza` (ou quantos sobrenomes for preciso, como `maria das neves de souza e silva`); espaços repetidos viram `_` e tudo vai em TitleCase (`Maria_Das_Neves_De_Souza_E_Silva`), sem limite de tokens nem de caracteres. **Criar identidade** já a mostra na lista de identidades, sem gravar nenhum crop.
+- **Observação contínua e Finalizar:** o watcher observa a pasta de imagens continuamente e inclui fotos novas na fila sem reabrir a janela; também **remove da fila e dos contadores as imagens apagadas da pasta**, corrigindo contagens inconsistentes (como `2/2`). Ao chegar a 100% das imagens revisadas, o botão **Finalizar** aparece, conclui a sessão e fecha a interface; se surgirem novas fotos, o progresso volta a ficar pendente.
+- **Atribuídos em grafo, edição e Desagregar:** as associações aparecem em árvore por identidade (também com os badges `#N`/`+N`), com busca por nome de identidade ou arquivo. Clicar no checkbox ou no nome do grupo marca/desmarca os filhos, e **Selecionar todos** atua sobre os grupos da busca atual. **Editar selecionados** e **Desagregar** ficam **lado a lado**: **Editar selecionados** carrega os itens no fluxo de revisão com faixa `EDITANDO` e marcação nos rostos, e **Salvar edição** (ou `Enter`) grava os recortes associados preservando o histórico (`edit_of`, `moved_to`) e bloqueando colisões e SHA duplicado. **Desagregar** remove o vínculo e **devolve a imagem à fila de imagens a resolver como novo item**.
+- **Saída por identidade:** recortes alinhados 112×112 BGR salvos como JPEG em `<output>/<Identidade>/<Identidade>_0001.jpg`, uma face por arquivo (exigência do `FaceGallery.enroll`). Nenhum arquivo é sobrescrito; colisões de nome normalizado ou SHA-256 duplicado entre identidades são bloqueadas com aviso claro.
+- **Retomada e rastreabilidade:** `gallery_manifest.json` registra o status de cada imagem (`detected`, `no_face`, `error`, `assigned`, `ignored`), `ignored_faces` por imagem e cada confirmação com `source_path`, `face_index`, `sha256`, `identity`, `timestamp`, `confirmed_by`, hash dos pesos YuNet, `bbox`, `det_score` e motivo de skip. Uma nova execução pula o que já foi processado; `gallery_builder.log` e o painel de logs recolhível guardam erros e fotos sem rosto com timestamp.
+- **Opções úteis:**
+  - `--headless`: roda a detecção sem abrir a janela (sem atribuição de identidades, que é manual).
+  - `--score-threshold 0.8`: confiança mínima do YuNet para aceitar uma detecção.
+  - `--det-size 640`, `--max-side 1280`: escalas da detecção YuNet (lado menor e teto do lado maior).
+  - `--retry-errors`: reprocessa imagens marcadas como `error` no manifesto.
 
 ## LFW, treino do adaptador e avaliação
 
@@ -265,6 +297,10 @@ pytest
 ```
 
 Cobertura: factory/protocolo (incluindo `auraface`), extrator AuraFace (bbox YuNet → xyxy, ordenação de landmarks, pré-processamento RGB/NCHW, `embed_aligned` com flip), desenho da bbox, adaptador 512→512 + L2, métricas 1:N e verificação 10-fold sintéticas, loader de `.bin` sintético, prepare dos benchmarks via zip local, train/evaluate com extractor mockado, enroll/identify, figuras comparativas (`plot-comparison`). Os testes não baixam LFW, `buffalo_l` nem os ONNX do AuraFace (são mockados); `torch` é necessário só para os testes do adaptador.
+
+Testes end-to-end do gerador de galeria:
+- `tests/test_gallery_ui_e2e.py`: aciona a interface Tkinter real com eventos de teclado/mouse e `GalleryJob` real (detecção determinística mockada), 100% offline; cobre atalhos `1..9`, `Espaço`/`Enter` por rosto, stack sem `IndexError`, identidades longas e seleção do grafo (pai colapsado, busca e persistência).
+- `tests/test_e2e_playwright.py`: usa Playwright sobre um harness HTTP **localhost** (`tests/gallery_e2e_harness.py`) ligado ao mesmo `GalleryJob`, sem rede externa. Para executá-lo, instale o cliente e o navegador de teste (`pip install playwright && playwright install chromium`); quando indisponíveis, o módulo é ignorado pelo `pytest`.
 
 `tests/fairness_audit/` traz os scripts de auditoria de fairness: **avaliações tecnológicas/cenário de pares e galerias estáticas** que reutilizam conceitos da ISO/IEC 19795-6:2012 e da ISO/IEC 19795-10:2024, **não conformes** a nenhuma das duas normas (ver não conformidade, IC 95%, FMR intra/inter, resolução ~3/n, proveniência do rótulo e "o que NÃO afirmar" em `tests/fairness_audit/README.MD`); dependências extras em `tests/fairness_audit/requirements_fairness.txt` (pandas, seaborn).
 
